@@ -21,3 +21,6 @@ xcuserdata/
 # Config file
 config.json
 *.profraw
+
+# Signing certificate backups (never commit)
+.signing/
