@@ -11,10 +11,19 @@ import AppKit
 enum StatusIcon {
     static let size = NSSize(width: 18, height: 18)
 
-    private enum Node {
+    private enum Node: Hashable {
         case open, half, filled
         case count(String)
     }
+
+    private struct CacheKey: Hashable {
+        let node: Node
+        let showsActivity: Bool
+        let description: String
+    }
+
+    private static var cache: [CacheKey: NSImage] = [:]
+    private static let cachedMarkPath: CGPath = makeMarkPath()
 
     // Mark geometry in points (y up). Bar edges sit on whole points so 1x stays crisp.
     private static let bar: CGFloat = 3
@@ -48,6 +57,9 @@ enum StatusIcon {
         }
 
         let showsActivity = connected > 0 && busy > 0
+        let key = CacheKey(node: node, showsActivity: showsActivity, description: description)
+        if let cached = cache[key] { return cached }
+
         let width = showsActivity ? size.width + 4.5 : size.width
 
         let image = NSImage(size: NSSize(width: width, height: size.height), flipped: false) { _ in
@@ -55,7 +67,7 @@ enum StatusIcon {
             context.setFillColor(NSColor.black.cgColor)
             context.setStrokeColor(NSColor.black.cgColor)
 
-            context.addPath(markPath())
+            context.addPath(cachedMarkPath)
             context.fillPath()
             drawNode(node, in: context)
 
@@ -67,11 +79,12 @@ enum StatusIcon {
         }
         image.isTemplate = true
         image.accessibilityDescription = description
+        cache[key] = image
         return image
     }
 
     /// The "F": one closed outline with round bar ends and small inner fillets.
-    private static func markPath() -> CGPath {
+    private static func makeMarkPath() -> CGPath {
         let x0 = stemX, x1 = stemX + bar
         let topBarBottom = markTop - bar
         let armTop = armY + bar / 2, armBottom = armY - bar / 2

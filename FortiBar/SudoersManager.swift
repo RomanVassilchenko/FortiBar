@@ -1,6 +1,7 @@
 import Foundation
+import Darwin
 
-enum SudoersStatus: Equatable {
+nonisolated enum SudoersStatus: Equatable {
     /// Rule installed by FortiBar and matching the current openfortivpn path
     case managed
     /// Passwordless sudo works, but through a rule FortiBar did not install
@@ -49,6 +50,113 @@ final class SudoersManager {
 
     private init() {}
 
+    /// Cached sudoers probe results, keyed by the files' metadata and a short TTL so opening
+    /// the menu bar panel does not spawn three `sudo` processes on every click.
+    private nonisolated struct FileFingerprint: Equatable {
+        var dev: dev_t
+        var ino: ino_t
+        var size: off_t
+        var mtimeSec: Int
+        var mtimeNsec: Int
+
+        static func of(_ path: String) -> FileFingerprint? {
+            var info = stat()
+            guard stat(path, &info) == 0 else { return nil }
+            return FileFingerprint(
+                dev: info.st_dev,
+                ino: info.st_ino,
+                size: info.st_size,
+                mtimeSec: info.st_mtimespec.tv_sec,
+                mtimeNsec: info.st_mtimespec.tv_nsec
+            )
+        }
+    }
+
+    private nonisolated struct EnvironmentFingerprint: Equatable {
+        var sudoers: FileFingerprint?
+        var sudoersDir: FileFingerprint?
+        var rule: FileFingerprint?
+        var legacyRule: FileFingerprint?
+
+        static func current(rulePath: String, legacyPath: String) -> EnvironmentFingerprint {
+            EnvironmentFingerprint(
+                sudoers: .of("/etc/sudoers"),
+                sudoersDir: .of("/etc/sudoers.d"),
+                rule: .of(rulePath),
+                legacyRule: .of(legacyPath)
+            )
+        }
+    }
+
+    private nonisolated struct StatusCacheEntry {
+        var binaryPath: String
+        var needsRoutes: Bool
+        var fingerprint: EnvironmentFingerprint
+        var status: SudoersStatus
+        var checkedAt: Date
+    }
+
+    private nonisolated struct AllowedCacheEntry {
+        var binaryPath: String
+        var fingerprint: EnvironmentFingerprint
+        var allowed: Bool
+        var checkedAt: Date
+    }
+
+    private nonisolated final class ProbeCache: @unchecked Sendable {
+        private let lock = NSLock()
+        private var statusEntry: StatusCacheEntry?
+        private var allowedEntry: AllowedCacheEntry?
+
+        func status(binaryPath: String, needsRoutes: Bool, fingerprint: EnvironmentFingerprint, now: Date, ttl: TimeInterval) -> SudoersStatus? {
+            lock.lock()
+            defer { lock.unlock() }
+            guard let entry = statusEntry,
+                  entry.binaryPath == binaryPath,
+                  entry.needsRoutes == needsRoutes,
+                  entry.fingerprint == fingerprint,
+                  now.timeIntervalSince(entry.checkedAt) < ttl else { return nil }
+            return entry.status
+        }
+
+        func storeStatus(_ entry: StatusCacheEntry) {
+            lock.lock()
+            statusEntry = entry
+            lock.unlock()
+        }
+
+        func allowed(binaryPath: String, fingerprint: EnvironmentFingerprint, now: Date, ttl: TimeInterval) -> Bool? {
+            lock.lock()
+            defer { lock.unlock() }
+            guard let entry = allowedEntry,
+                  entry.binaryPath == binaryPath,
+                  entry.fingerprint == fingerprint,
+                  now.timeIntervalSince(entry.checkedAt) < ttl else { return nil }
+            return entry.allowed
+        }
+
+        func storeAllowed(_ entry: AllowedCacheEntry) {
+            lock.lock()
+            allowedEntry = entry
+            lock.unlock()
+        }
+
+        func invalidate() {
+            lock.lock()
+            statusEntry = nil
+            allowedEntry = nil
+            lock.unlock()
+        }
+    }
+
+    private static let cacheTTL: TimeInterval = 60
+    private nonisolated let cache = ProbeCache()
+
+    /// Clears cached sudoers checks (called after install/remove or an unexpected sudo failure).
+    nonisolated func invalidateCache() {
+        cache.invalidate()
+    }
+
     /// The only route commands the rule allows: network routes bound to a ppp interface.
     /// Argument wildcards keep the rule readable; values are CIDR-checked before use.
     static let routeCommands = ["add", "change", "delete"].map { "/sbin/route -n \($0) -net * -interface ppp*" }
@@ -69,31 +177,63 @@ final class SudoersManager {
     func status(for binaryPath: String?, needsRoutes: Bool = ConfigManager.shared.config.needsRoutePermission) -> SudoersStatus {
         guard let binaryPath = binaryPath else { return .binaryNotFound }
 
-        let ruleInstalled = FileManager.default.fileExists(atPath: Self.rulePath)
-        let legacyInstalled = FileManager.default.fileExists(atPath: LegacyMigration.legacySudoersRulePath)
-        let allowed = isAllowed(binaryPath: binaryPath)
+        let now = Date()
+        let fingerprint = EnvironmentFingerprint.current(rulePath: Self.rulePath, legacyPath: LegacyMigration.legacySudoersRulePath)
+        if let cached = cache.status(binaryPath: binaryPath, needsRoutes: needsRoutes, fingerprint: fingerprint, now: now, ttl: Self.cacheTTL) {
+            return cached
+        }
 
+        let ruleInstalled = fingerprint.rule != nil
+        let legacyInstalled = fingerprint.legacyRule != nil
+        let allowed = probeAllowed(binaryPath: binaryPath, fingerprint: fingerprint, now: now)
+
+        let computed: SudoersStatus
         if allowed && needsRoutes && !routesAllowed() {
-            return .routesMissing
-        }
-        // The legacy rule never had it, and its status already asks for an update
-        if allowed && !legacyInstalled && !forceStopAllowed() {
-            return .forceStopMissing
+            computed = .routesMissing
+        } else if allowed && !legacyInstalled && !forceStopAllowed() {
+            // The legacy rule never had it, and its status already asks for an update
+            computed = .forceStopMissing
+        } else {
+            switch (allowed, ruleInstalled) {
+            case (true, true): computed = legacyInstalled ? .legacyRule : .managed
+            case (true, false): computed = legacyInstalled ? .legacyRule : .external
+            case (false, true): computed = .outdated
+            case (false, false): computed = legacyInstalled ? .outdated : .missing
+            }
         }
 
-        switch (allowed, ruleInstalled) {
-        case (true, true): return legacyInstalled ? .legacyRule : .managed
-        case (true, false): return legacyInstalled ? .legacyRule : .external
-        case (false, true): return .outdated
-        case (false, false): return legacyInstalled ? .outdated : .missing
-        }
+        cache.storeStatus(StatusCacheEntry(
+            binaryPath: binaryPath,
+            needsRoutes: needsRoutes,
+            fingerprint: fingerprint,
+            status: computed,
+            checkedAt: now
+        ))
+        return computed
     }
 
     /// Runs the binary through `sudo -n` (never prompts) with a harmless flag.
     /// `sudo -l` is not enough: for administrators it also lists commands that still need a password.
     func isAllowed(binaryPath: String) -> Bool {
+        let fingerprint = EnvironmentFingerprint.current(rulePath: Self.rulePath, legacyPath: LegacyMigration.legacySudoersRulePath)
+        return probeAllowed(binaryPath: binaryPath, fingerprint: fingerprint, now: Date())
+    }
+
+    private func probeAllowed(binaryPath: String, fingerprint: EnvironmentFingerprint, now: Date) -> Bool {
+        if let cached = cache.allowed(binaryPath: binaryPath, fingerprint: fingerprint, now: now, ttl: Self.cacheTTL) {
+            return cached
+        }
+
         let result = Subprocess.run("/usr/bin/sudo", ["-n", binaryPath, "--version"])
-        return result.status == 0 && !Self.needsPassword(result.output)
+        let allowed = result.status == 0 && !Self.needsPassword(result.output)
+
+        cache.storeAllowed(AllowedCacheEntry(
+            binaryPath: binaryPath,
+            fingerprint: fingerprint,
+            allowed: allowed,
+            checkedAt: now
+        ))
+        return allowed
     }
 
     /// Deletes a route that cannot exist (TEST-NET-1 on a ppp unit that is never created):
@@ -167,11 +307,13 @@ final class SudoersManager {
         """
 
         try runAsAdministrator(script, prompt: "FortiBar wants to allow openfortivpn to start the VPN tunnel (and to force-stop it if it hangs) without asking for your password.")
+        invalidateCache()
     }
 
     /// Blocking: shows the macOS administrator password dialog.
     func remove() throws {
         try runAsAdministrator("/bin/rm -f \(Self.rulePath) \(LegacyMigration.legacySudoersRulePath)", prompt: "FortiBar wants to remove its openfortivpn sudo rule.")
+        invalidateCache()
     }
 
     // MARK: - Helpers

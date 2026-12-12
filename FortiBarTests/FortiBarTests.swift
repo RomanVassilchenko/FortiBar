@@ -196,6 +196,52 @@ struct CLIParsingTests {
         #expect(CommandLineTool.validate(old, previous: old) == nil)
         #expect(CommandLineTool.validate(old) != nil)
     }
+
+    @Test func unifiedValidationChecksHostPrefixAndSHA256Cert() {
+        let dashHost = VPNServer(name: "Office", host: "-evil", port: 443, username: "me", password: nil, trustedCert: nil)
+        #expect(dashHost.validate() != nil)
+
+        let badCert = VPNServer(name: "Office", host: "vpn.example.com", port: 443, username: "me", password: nil, trustedCert: "not-hex")
+        #expect(badCert.validate() != nil)
+
+        let goodCert = VPNServer(name: "Office", host: "vpn.example.com", port: 443, username: "me",
+                                 password: nil, trustedCert: String(repeating: "a", count: 64))
+        #expect(goodCert.validate() == nil)
+    }
+}
+
+struct StatusIconCacheTests {
+    @Test func cachesImagesPerVisualState() {
+        let first = StatusIcon.image(connected: 1, busy: 0)
+        let second = StatusIcon.image(connected: 1, busy: 0)
+        let other = StatusIcon.image(connected: 2, busy: 0)
+        #expect(first === second)
+        #expect(first !== other)
+    }
+}
+
+struct LogFileTests {
+    @Test func batchesLinesAndRotatesWhenExceedingMaxSize() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("fortibar-log-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let logURL = dir.appendingPathComponent("fortibar.log")
+
+        let logFile = LogFile(url: logURL, maxSize: 32)
+        logFile.append(["first line", "second line"])
+        logFile.flush()
+
+        let content = try String(contentsOf: logURL, encoding: .utf8)
+        #expect(content == "first line\nsecond line\n")
+
+        // Exceed maxSize, then write again to trigger rotation
+        logFile.append([String(repeating: "x", count: 40)])
+        logFile.append(["after rotation"])
+        logFile.flush()
+
+        let rotated = logURL.appendingPathExtension("1")
+        #expect(FileManager.default.fileExists(atPath: rotated.path))
+        #expect(try String(contentsOf: logURL, encoding: .utf8) == "after rotation\n")
+    }
 }
 
 struct MigrationTests {

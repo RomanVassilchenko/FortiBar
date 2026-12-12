@@ -1,5 +1,17 @@
 # Changelog
 
+## v1.8.2
+
+### Changed
+- Lower energy usage while connected: traffic and health updates are isolated from tunnel state, log output no longer triggers panel or Statistics redraws, and the monitor timer switches to an adaptive background schedule with timer coalescing when the menu bar panel is closed
+- Health checks ping IPv4 targets directly over a non-privileged ICMP socket instead of spawning `/sbin/ping`, and interface/peer lookups use `getifaddrs` instead of `/sbin/ifconfig`
+- Sudoers permission checks are cached against `/etc/sudoers` metadata so opening the menu bar panel does not spawn `sudo` on every click
+- Log file writes use a persistent handle with batched writes, `state.json` writes are coalesced off the main thread, and `StatusIcon` / `ByteFormat` / regexes are cached
+- Settings editor and server list avoid full table reloads, debounce `openfortivpn` path saves, move Keychain writes and deletes off the main thread, and share unified server validation with the CLI
+
+### Internal
+- Dependabot checks pinned GitHub Actions weekly and automatically enables squash auto-merge once CI and CodeQL pass
+
 ## v1.8.1
 
 ### Changed

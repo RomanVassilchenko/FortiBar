@@ -119,22 +119,89 @@ nonisolated enum InterfaceCounters {
         }
         return result
     }
+
+    /// Finds the ppp interface holding the given local IPv4 address (e.g. "ppp1") via getifaddrs.
+    static func pppInterface(forLocalIPv4 ip: String) -> String? {
+        var target = in_addr()
+        guard inet_pton(AF_INET, ip, &target) == 1 else { return nil }
+
+        var list: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&list) == 0, let first = list else { return nil }
+        defer { freeifaddrs(list) }
+
+        var cursor: UnsafeMutablePointer<ifaddrs>? = first
+        while let entry = cursor {
+            defer { cursor = entry.pointee.ifa_next }
+            guard let address = entry.pointee.ifa_addr,
+                  Int32(address.pointee.sa_family) == AF_INET else { continue }
+            let name = String(cString: entry.pointee.ifa_name)
+            guard name.hasPrefix("ppp") else { continue }
+            let sin = address.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee }
+            if sin.sin_addr.s_addr == target.s_addr {
+                return name
+            }
+        }
+        return nil
+    }
+
+    /// Peer IPv4 address of a point-to-point interface (e.g. "ppp0" → "169.254.2.1") via getifaddrs.
+    static func peerIPv4(of interface: String) -> String? {
+        var list: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&list) == 0, let first = list else { return nil }
+        defer { freeifaddrs(list) }
+
+        var cursor: UnsafeMutablePointer<ifaddrs>? = first
+        while let entry = cursor {
+            defer { cursor = entry.pointee.ifa_next }
+            guard (entry.pointee.ifa_flags & UInt32(IFF_POINTOPOINT)) != 0,
+                  let dst = entry.pointee.ifa_dstaddr,
+                  Int32(dst.pointee.sa_family) == AF_INET,
+                  String(cString: entry.pointee.ifa_name) == interface else { continue }
+            var addr = dst.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr }
+            var buffer = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+            guard inet_ntop(AF_INET, &addr, &buffer, socklen_t(buffer.count)) != nil else { continue }
+            return String(cString: buffer)
+        }
+        return nil
+    }
 }
 
 nonisolated enum TunnelProbe {
-    /// Hostnames and IPv4 addresses only: the value is handed to /sbin/ping as an argument.
+    private static let hostRegex = try! NSRegularExpression(pattern: "^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$")
+    private static let interfaceRegex = try! NSRegularExpression(pattern: "^[a-z]+[0-9]+$")
+    private static let pppInterfaceRegex = try! NSRegularExpression(pattern: "^ppp[0-9]+$")
+    private static let latencyRegex = try! NSRegularExpression(pattern: #"time[=<]\s*[0-9]+(\.[0-9]+)?"#)
+
+    private static func matches(_ regex: NSRegularExpression, in value: String) -> Bool {
+        let range = NSRange(value.startIndex..<value.endIndex, in: value)
+        return regex.firstMatch(in: value, range: range) != nil
+    }
+
+    /// Hostnames and IPv4 addresses only: the value may be handed to /sbin/ping as an argument.
     static func isValidHost(_ value: String) -> Bool {
-        guard value.count <= 253 else { return false }
-        return value.range(of: "^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$", options: .regularExpression) != nil
+        guard !value.isEmpty, value.count <= 253 else { return false }
+        return matches(hostRegex, in: value)
     }
 
     /// Blocking: one ICMP echo to `host`, sent through `interface` when given.
     /// Returns the round trip in milliseconds, or nil without a reply.
     static func ping(host: String, interface: String?) -> Double? {
         guard isValidHost(host) else { return nil }
+        let boundInterface = interface.flatMap { matches(interfaceRegex, in: $0) ? $0 : nil }
+
+        // Direct non-privileged ICMP datagram socket for IPv4 avoids spawning /sbin/ping
+        var addr = in_addr()
+        if inet_pton(AF_INET, host, &addr) == 1 {
+            switch icmpPing(address: addr, interface: boundInterface, timeout: 2.0) {
+            case .replied(let ms): return ms
+            case .timedOut: return nil
+            case .socketUnavailable: break
+            }
+        }
+
         var arguments = ["-n", "-c", "1", "-W", "2000"]
-        if let interface, interface.range(of: "^[a-z]+[0-9]+$", options: .regularExpression) != nil {
-            arguments += ["-b", interface]
+        if let boundInterface {
+            arguments += ["-b", boundInterface]
         }
         arguments.append(host)
         // The watchdog also covers a hostname lookup that never returns
@@ -142,9 +209,125 @@ nonisolated enum TunnelProbe {
         return result.status == 0 ? latency(inPingOutput: result.output) : nil
     }
 
+    private enum ICMPResult {
+        case replied(Double)
+        case timedOut
+        case socketUnavailable
+    }
+
+    /// One ICMP Echo Request/Reply over a non-privileged Darwin ICMP datagram socket.
+    private static func icmpPing(address: in_addr, interface: String?, timeout: TimeInterval) -> ICMPResult {
+        let fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_ICMP)
+        guard fd >= 0 else { return .socketUnavailable }
+        defer { close(fd) }
+
+        _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
+
+        if let interface {
+            var ifIndex = if_nametoindex(interface)
+            guard ifIndex != 0 else { return .timedOut }
+            guard setsockopt(fd, IPPROTO_IP, IP_BOUND_IF, &ifIndex, socklen_t(MemoryLayout<UInt32>.size)) == 0 else {
+                return .socketUnavailable
+            }
+        }
+
+        // 8-byte ICMP Echo Request header + 8-byte random token to match our reply
+        let seq = UInt16.random(in: 1...UInt16.max)
+        let token = UInt64.random(in: 1...UInt64.max)
+        var packet = [UInt8](repeating: 0, count: 16)
+        packet[0] = 8 // ICMP_ECHO
+        packet[1] = 0 // code
+        packet[4] = UInt8(truncatingIfNeeded: seq >> 8)
+        packet[5] = UInt8(truncatingIfNeeded: seq)
+        packet[6] = UInt8(truncatingIfNeeded: seq >> 8)
+        packet[7] = UInt8(truncatingIfNeeded: seq)
+        withUnsafeBytes(of: token.bigEndian) { bytes in
+            for i in 0..<8 { packet[8 + i] = bytes[i] }
+        }
+        let sum = icmpChecksum(packet)
+        packet[2] = UInt8(sum >> 8)
+        packet[3] = UInt8(sum & 0xFF)
+
+        var destination = sockaddr_in()
+        destination.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        destination.sin_family = sa_family_t(AF_INET)
+        destination.sin_addr = address
+
+        let start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+        let sent: Int = withUnsafePointer(to: &destination) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                packet.withUnsafeBytes { raw in
+                    sendto(fd, raw.baseAddress, raw.count, 0, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+        }
+        guard sent == packet.count else { return .timedOut }
+
+        let deadlineNs = start + UInt64(timeout * 1_000_000_000)
+        var buffer = [UInt8](repeating: 0, count: 256)
+
+        while true {
+            let now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+            guard now < deadlineNs else { return .timedOut }
+            let remainingNs = deadlineNs - now
+            var tv = timeval(
+                tv_sec: Int(remainingNs / 1_000_000_000),
+                tv_usec: Int32((remainingNs % 1_000_000_000) / 1_000)
+            )
+            if tv.tv_sec == 0 && tv.tv_usec == 0 { tv.tv_usec = 1000 }
+            setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+
+            let received = buffer.withUnsafeMutableBytes { recv(fd, $0.baseAddress, $0.count, 0) }
+            if received < 0 {
+                if errno == EINTR { continue }
+                return .timedOut
+            }
+
+            // Darwin SOCK_DGRAM ICMP includes the IPv4 header before the ICMP payload
+            let icmpOffset: Int
+            if received >= 20, (buffer[0] >> 4) == 4 {
+                icmpOffset = Int(buffer[0] & 0x0F) * 4
+            } else {
+                icmpOffset = 0
+            }
+            guard icmpOffset + 16 <= received else { continue }
+            guard buffer[icmpOffset] == 0, buffer[icmpOffset + 1] == 0 else { continue } // ICMP_ECHOREPLY
+
+            let replySeq = (UInt16(buffer[icmpOffset + 6]) << 8) | UInt16(buffer[icmpOffset + 7])
+            guard replySeq == seq else { continue }
+
+            var replyToken: UInt64 = 0
+            for i in 0..<8 {
+                replyToken = (replyToken << 8) | UInt64(buffer[icmpOffset + 8 + i])
+            }
+            guard replyToken == token else { continue }
+
+            let elapsedNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start
+            return .replied(Double(elapsedNs) / 1_000_000.0)
+        }
+    }
+
+    private static func icmpChecksum(_ bytes: [UInt8]) -> UInt16 {
+        var sum: UInt32 = 0
+        var i = 0
+        while i + 1 < bytes.count {
+            sum += (UInt32(bytes[i]) << 8) | UInt32(bytes[i + 1])
+            i += 2
+        }
+        if i < bytes.count {
+            sum += UInt32(bytes[i]) << 8
+        }
+        while (sum >> 16) != 0 {
+            sum = (sum & 0xFFFF) + (sum >> 16)
+        }
+        return ~UInt16(sum & 0xFFFF)
+    }
+
     /// "64 bytes from 10.0.0.1: icmp_seq=0 ttl=64 time=12.345 ms" → 12.345
     static func latency(inPingOutput output: String) -> Double? {
-        guard let range = output.range(of: #"time[=<]\s*[0-9]+(\.[0-9]+)?"#, options: .regularExpression) else { return nil }
+        let nsRange = NSRange(output.startIndex..<output.endIndex, in: output)
+        guard let match = latencyRegex.firstMatch(in: output, range: nsRange),
+              let range = Range(match.range, in: output) else { return nil }
         let digits = output[range].drop { !$0.isNumber }
         return Double(digits)
     }
@@ -160,10 +343,10 @@ nonisolated enum TunnelProbe {
         return nil
     }
 
-    /// Blocking: the peer address of a ppp interface, e.g. "ppp0" → "169.254.2.1".
+    /// The peer address of a ppp interface, e.g. "ppp0" → "169.254.2.1".
     static func peerAddress(of interface: String) -> String? {
-        guard interface.range(of: "^ppp[0-9]+$", options: .regularExpression) != nil else { return nil }
-        return peerAddress(inIfconfig: Subprocess.run("/sbin/ifconfig", [interface], timeout: 5).output)
+        guard matches(pppInterfaceRegex, in: interface) else { return nil }
+        return InterfaceCounters.peerIPv4(of: interface)
     }
 }
 

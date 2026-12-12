@@ -280,12 +280,16 @@ enum CommandLineTool {
         return state
     }
 
-    /// Resolved path of this executable (the CLI and the app are the same binary).
-    static func executableURL() -> URL {
+    private static let cachedExecutableURL: URL = {
         var size = UInt32(PATH_MAX)
         var buffer = [CChar](repeating: 0, count: Int(size))
         _ = _NSGetExecutablePath(&buffer, &size)
         return URL(fileURLWithPath: String(cString: buffer)).resolvingSymlinksInPath()
+    }()
+
+    /// Resolved path of this executable (the CLI and the app are the same binary).
+    static func executableURL() -> URL {
+        cachedExecutableURL
     }
 
     /// True when `pid` runs an executable with this one's name; true as well when its path cannot be read.
@@ -312,8 +316,7 @@ enum CommandLineTool {
         while Date() < deadline {
             Thread.sleep(forTimeInterval: 0.3)
             if let state = runningState() {
-                // Let the app finish starting up (send() retries if its socket is not up yet)
-                Thread.sleep(forTimeInterval: 0.5)
+                // CLIBridge starts the command socket before writing state.json (and send() retries if needed)
                 return state
             }
         }

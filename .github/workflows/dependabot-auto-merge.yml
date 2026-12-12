@@ -1,0 +1,44 @@
+name: "Dependabot Auto-Merge"
+
+# Automatically approves and enables auto-merge on Dependabot PRs once required
+# status checks (CI, CodeQL, PR build) pass.
+#
+# Never checks out PR code: safe to run on pull_request_target so GITHUB_TOKEN
+# has permission to approve and queue auto-merge.
+#
+# Repository settings required on GitHub:
+# - Settings › General › Pull Requests: enable "Allow auto-merge"
+# - Settings › Actions › General › Workflow permissions:
+#   enable "Allow GitHub Actions to create and approve pull requests" (if reviews are required)
+# - Branch protection / ruleset on main: require CI and CodeQL checks so auto-merge waits for them.
+on:
+  pull_request_target:
+    types: [opened, reopened, synchronize, ready_for_review]
+
+permissions:
+  contents: read
+
+jobs:
+  auto-merge:
+    name: Approve and queue auto-merge
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    if: github.actor == 'dependabot[bot]' && github.event.pull_request.user.login == 'dependabot[bot]'
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Approve and enable auto-merge
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          # Best-effort approval (succeeds when GitHub Actions PR approval is enabled in repo settings)
+          gh pr review --approve "$PR_URL" || echo "::notice::Could not auto-approve (enable 'Allow GitHub Actions to create and approve pull requests' if branch protection requires reviews)"
+
+          # Queue squash auto-merge so GitHub merges automatically once required checks pass
+          if ! gh pr merge --auto --squash --delete-branch "$PR_URL"; then
+            echo "::warning::Could not enable auto-merge for $PR_URL ($PR_TITLE). Check that 'Allow auto-merge' and required status checks are enabled in repository settings."
+            exit 1
+          fi

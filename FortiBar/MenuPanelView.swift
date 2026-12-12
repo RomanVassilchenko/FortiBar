@@ -4,6 +4,7 @@ import SwiftUI
 struct MenuPanelView: View {
     @ObservedObject var model: PanelViewModel
     @ObservedObject var vpn: VPNManager
+    @ObservedObject var liveStore: TunnelLiveStore
 
     /// Rows shown before the server list starts scrolling
     private let maxVisibleServers = 6
@@ -42,7 +43,7 @@ struct MenuPanelView: View {
             ForEach(vpn.tunnels) { tunnel in
                 TunnelCard(
                     tunnel: tunnel,
-                    live: vpn.live[tunnel.serverID],
+                    live: liveStore.live[tunnel.serverID],
                     onDisconnect: { model.disconnect(serverID: tunnel.serverID) },
                     // ⌘D stays unambiguous: only with a single tunnel
                     disconnectShortcut: vpn.tunnels.count == 1
@@ -119,7 +120,7 @@ struct MenuPanelView: View {
                 PanelServerRow(
                     server: server,
                     tunnel: vpn.status(for: server.id),
-                    live: vpn.live[server.id],
+                    live: liveStore.live[server.id],
                     hasPassword: !model.serversWithoutPassword.contains(server.id)
                 ) {
                     model.toggle(server)
@@ -291,8 +292,14 @@ extension TunnelCard {
 }
 
 enum ByteFormat {
+    private static let binaryFormatter: ByteCountFormatter = {
+        let formatter = ByteCountFormatter()
+        formatter.countStyle = .binary
+        return formatter
+    }()
+
     static func size(_ bytes: UInt64) -> String {
-        ByteCountFormatter.string(fromByteCount: Int64(clamping: bytes), countStyle: .binary)
+        binaryFormatter.string(fromByteCount: Int64(clamping: bytes))
     }
 
     static func rate(_ bytesPerSecond: Double) -> String {
