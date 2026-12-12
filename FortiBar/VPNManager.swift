@@ -4,7 +4,7 @@ import UserNotifications
 import Combine
 import Network
 
-enum VPNState: Equatable {
+nonisolated enum VPNState: Equatable {
     case disconnected
     case connecting
     case connected(serverName: String)
@@ -101,6 +101,12 @@ private final class TunnelConnection {
     }
 }
 
+/// Live traffic and health state for connected tunnels, isolated from `VPNManager`
+/// so periodic traffic ticks do not trigger redraws in views that only observe `tunnels`.
+final class TunnelLiveStore: ObservableObject {
+    @Published fileprivate(set) var live: [String: TunnelLive] = [:]
+}
+
 /// Manages openfortivpn tunnels: one at a time by default, or several side by side
 /// when "Allow multiple connections" is on. Each tunnel has its own root process,
 /// status, log lines and optional static routes through its ppp interface.
@@ -111,12 +117,14 @@ class VPNManager: ObservableObject {
 
     /// One entry per active/connecting tunnel, in connection order.
     @Published private(set) var tunnels: [TunnelStatus] = []
-    @Published private(set) var connectionLogs: [String] = []
+    /// Log lines for Settings › Log (delivered via `.vpnLogsChanged`, not `@Published`,
+    /// so incoming log lines do not trigger redraws of the menu bar panel or Statistics tab).
+    private(set) var connectionLogs: [String] = []
     /// Last failure per server id (shown by the CLI); cleared on the next connect
     @Published private(set) var lastErrors: [String: TunnelError] = [:]
-    /// Traffic and health of connected tunnels, by server id. Separate from `tunnels`
-    /// because it changes every couple of seconds and must not rewrite state.json.
-    @Published private(set) var live: [String: TunnelLive] = [:]
+    /// Traffic and health of connected tunnels, published separately to avoid unnecessary redraws.
+    let liveStore = TunnelLiveStore()
+    var live: [String: TunnelLive] { liveStore.live }
 
     struct TunnelError: Equatable {
         let message: String
@@ -133,6 +141,9 @@ class VPNManager: ObservableObject {
     /// Interfaces and gateways of the last network path: a change means a new network
     private var networkSignature: [String]?
     private var monitorTimer: Timer?
+    /// True while the menu bar popover is open: samples traffic at 2s and publishes to `liveStore`.
+    /// When false, ticks only as needed for health probes / counter wrap-around and skips UI publishes.
+    private var isPanelVisible = false
 
     /// Seconds before each reconnect attempt; the last value repeats
     static let reconnectDelays: [TimeInterval] = [2, 5, 10, 20, 30, 60]
@@ -219,7 +230,8 @@ class VPNManager: ObservableObject {
 
         // The Keychain can block (e.g. an access prompt after an update): keep the main thread free
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let passwords = servers.map { ($0, KeychainHelper.read(for: $0.id)) }
+            let allPasswords = KeychainHelper.readAll()
+            let passwords = servers.map { ($0, allPasswords[$0.id]) }
             self?.onMain { manager in
                 for (server, password) in passwords {
                     guard let password, !password.isEmpty else {
@@ -416,8 +428,14 @@ class VPNManager: ObservableObject {
         guard connections[conn.server.id] === conn else { return }
         let server = conn.server
 
-        for line in output.components(separatedBy: .newlines) where !line.isEmpty {
-            addLog(server.name, line)
+        let lines = output.components(separatedBy: .newlines).filter { !$0.isEmpty }
+        guard !lines.isEmpty else { return }
+        addLogs(server.name, lines)
+
+        for line in lines {
+            if SudoersManager.needsPassword(line) {
+                SudoersManager.shared.invalidateCache()
+            }
 
             // Trust on first use: an unpinned gateway certificate that fails validation is pinned
             // and the attempt repeated. A pinned certificate that stops matching is an error.
@@ -458,9 +476,20 @@ class VPNManager: ObservableObject {
         }
     }
 
+    private nonisolated static let certDigestRegex = try! NSRegularExpression(pattern: #"--trusted-cert\s+[0-9a-fA-F]{64}\b"#)
+    private nonisolated static let assignedAddressRegex = try! NSRegularExpression(pattern: #"Got addresses: \[[^\],]+"#)
+    private nonisolated static let nameserversRegex = try! NSRegularExpression(pattern: #"\bns \[[^\]]*\]"#)
+    private nonisolated static let interfaceRegex = try! NSRegularExpression(pattern: #"Using interface ppp\d+"#)
+
+    private nonisolated static func firstMatch(_ regex: NSRegularExpression, in line: String) -> Range<String.Index>? {
+        let nsRange = NSRange(line.startIndex..<line.endIndex, in: line)
+        guard let match = regex.firstMatch(in: line, range: nsRange) else { return nil }
+        return Range(match.range, in: line)
+    }
+
     /// Extracts the digest from openfortivpn's "--trusted-cert <sha256>" hint.
     static func certificateDigest(in line: String) -> String? {
-        guard let range = line.range(of: #"--trusted-cert\s+[0-9a-fA-F]{64}\b"#, options: .regularExpression) else {
+        guard line.contains("--trusted-cert"), let range = firstMatch(certDigestRegex, in: line) else {
             return nil
         }
         return line[range].split(whereSeparator: \.isWhitespace).last.map { String($0).lowercased() }
@@ -514,7 +543,7 @@ class VPNManager: ObservableObject {
 
     /// Extracts the tunnel IP from openfortivpn's "Got addresses: [10.0.0.5], ns [...]" line.
     static func assignedAddress(in line: String) -> String? {
-        guard let range = line.range(of: #"Got addresses: \[[^\],]+"#, options: .regularExpression) else {
+        guard line.contains("Got addresses:"), let range = firstMatch(assignedAddressRegex, in: line) else {
             return nil
         }
         let match = line[range]
@@ -526,7 +555,7 @@ class VPNManager: ObservableObject {
     /// Extracts the DNS servers from "Got addresses: [10.0.0.5], ns [10.10.5.2, 0.0.0.0], ns_suffix [...]".
     /// Unset (0.0.0.0) entries are dropped.
     static func assignedNameservers(in line: String) -> [String] {
-        guard let range = line.range(of: #"\bns \[[^\]]*\]"#, options: .regularExpression),
+        guard line.contains("ns ["), let range = firstMatch(nameserversRegex, in: line),
               let open = line[range].firstIndex(of: "["), let close = line[range].lastIndex(of: "]") else { return [] }
         return line[line.index(after: open)..<close]
             .split(separator: ",")
@@ -536,7 +565,7 @@ class VPNManager: ObservableObject {
 
     /// Extracts the ppp interface from pppd's "Using interface ppp0" line.
     static func interfaceName(in line: String) -> String? {
-        guard let range = line.range(of: #"Using interface ppp\d+"#, options: .regularExpression) else {
+        guard line.contains("Using interface ppp"), let range = firstMatch(interfaceRegex, in: line) else {
             return nil
         }
         return String(line[range].dropFirst("Using interface ".count))
@@ -558,8 +587,10 @@ class VPNManager: ObservableObject {
         conn.sessionStart = now
         // The first probe waits a moment for routes and DNS to settle
         conn.nextProbeAt = now.addingTimeInterval(Self.firstProbeDelay)
-        live[server.id] = TunnelLive()
-        startMonitor()
+        if isPanelVisible {
+            liveStore.live[server.id] = TunnelLive()
+        }
+        scheduleMonitor()
         notifyStateChange()
         showNotification(title: reconnected ? "VPN Reconnected" : "VPN Connected", body: server.name)
 
@@ -570,7 +601,7 @@ class VPNManager: ObservableObject {
         let tunnelIP = status(for: server.id)?.assignedIP
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            // Fallback when pppd's "Using interface" line was not seen: look the IP up in ifconfig
+            // Fallback when pppd's "Using interface" line was not seen: look the IP up via getifaddrs
             guard let iface = knownInterface ?? Self.findInterface(tunnelIP: tunnelIP) else {
                 self?.onMain { $0.addLog(server.name, "ERROR: could not determine the ppp interface, static routes not added") }
                 return
@@ -579,24 +610,10 @@ class VPNManager: ObservableObject {
         }
     }
 
-    /// Blocking: finds the ppp interface holding the given local address, e.g. "ppp1".
+    /// Finds the ppp interface holding the given local address, e.g. "ppp1".
     static func findInterface(tunnelIP: String?) -> String? {
-        guard let tunnelIP = tunnelIP else { return nil }
-        let text = Subprocess.run("/sbin/ifconfig", []).output
-
-        // Blocks look like: "ppp1: flags=...\n\tinet 10.0.0.2 --> 169.254.2.1 ..."
-        var currentInterface: String?
-        for line in text.components(separatedBy: .newlines) {
-            if !line.hasPrefix("\t"), let name = line.split(separator: ":").first, !name.isEmpty {
-                currentInterface = String(name)
-            } else if let iface = currentInterface, iface.hasPrefix("ppp") {
-                let fields = line.split(whereSeparator: \.isWhitespace)
-                if fields.count >= 2, fields[0] == "inet", fields[1] == tunnelIP {
-                    return iface
-                }
-            }
-        }
-        return nil
+        guard let tunnelIP else { return nil }
+        return InterfaceCounters.pppInterface(forLocalIPv4: tunnelIP)
     }
 
     // MARK: - Static routes
@@ -622,6 +639,7 @@ class VPNManager: ObservableObject {
                 } else {
                     manager.addLog(server.name, "ERROR: could not add route \(cidr) via \(interface): \(result.output)")
                     if SudoersManager.needsPassword(result.output) {
+                        SudoersManager.shared.invalidateCache()
                         manager.addLog(server.name, "Static routes need permission: open Settings › Permission and click Update")
                         manager.showNotification(title: "Static routes not added", body: "\(server.name): update the permission in Settings")
                     }
@@ -740,6 +758,7 @@ class VPNManager: ObservableObject {
                 if result.status == 0 {
                     killed.append(pid)
                 } else if SudoersManager.needsPassword(output) {
+                    SudoersManager.shared.invalidateCache()
                     notAllowed = true
                     break
                 } else if !output.contains("No such process") {
@@ -1002,17 +1021,23 @@ class VPNManager: ObservableObject {
 
         if connections[conn.server.id] === conn {
             connections.removeValue(forKey: conn.server.id)
-            live.removeValue(forKey: conn.server.id)
+            liveStore.live.removeValue(forKey: conn.server.id)
             if !keepStatus {
                 removeTunnel(conn.server.id)
+            }
+            if connectedConnections.isEmpty {
+                stopMonitor()
             }
         }
     }
 
     // MARK: - Monitoring (traffic, health check, wake-up)
 
-    /// Seconds between traffic samples
+    /// Seconds between traffic samples while the menu bar panel is open
     private static let monitorInterval: TimeInterval = 2
+    /// Maximum seconds between background traffic samples while the panel is closed
+    /// (32-bit kernel counters wrap at 4 GiB, so 15s stays accurate even above 2 Gbps)
+    private static let backgroundMonitorInterval: TimeInterval = 15
     /// Seconds before the first probe of a new connection
     private static let firstProbeDelay: TimeInterval = 5
     /// Seconds between probes of a healthy tunnel
@@ -1025,14 +1050,49 @@ class VPNManager: ObservableObject {
     /// Wi-Fi and DNS need a moment after wake-up before a probe means anything
     private static let wakeSettleDelay: TimeInterval = 3
 
-    private func startMonitor() {
-        guard monitorTimer == nil else { return }
-        let timer = Timer(timeInterval: Self.monitorInterval, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.monitorTick() }
+    /// Called by AppDelegate when the menu bar popover opens or closes.
+    func setPanelVisible(_ visible: Bool) {
+        guard isPanelVisible != visible else { return }
+        isPanelVisible = visible
+        guard !connectedConnections.isEmpty else { return }
+        if visible {
+            monitorTick()
         }
-        // Common modes: keeps ticking while the menu bar menu or a window is tracking events
-        RunLoop.main.add(timer, forMode: .common)
-        monitorTimer = timer
+        scheduleMonitor()
+    }
+
+    private func scheduleMonitor() {
+        stopMonitor()
+        let active = connectedConnections
+        guard !active.isEmpty else { return }
+
+        if isPanelVisible {
+            let timer = Timer(timeInterval: Self.monitorInterval, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated { self?.monitorTick() }
+            }
+            timer.tolerance = 0.5
+            // Common modes: keeps ticking while the menu bar menu or a window is tracking events
+            RunLoop.main.add(timer, forMode: .common)
+            monitorTimer = timer
+        } else {
+            let now = Date()
+            let healthCheck = ConfigManager.shared.config.healthCheck
+            var nextWake = now.addingTimeInterval(Self.backgroundMonitorInterval)
+            if healthCheck {
+                for conn in active where !conn.probing {
+                    if conn.nextProbeAt < nextWake {
+                        nextWake = conn.nextProbeAt
+                    }
+                }
+            }
+            let delay = max(0.5, min(Self.backgroundMonitorInterval, nextWake.timeIntervalSince(now)))
+            let timer = Timer(timeInterval: delay, repeats: false) { [weak self] _ in
+                MainActor.assumeIsolated { self?.monitorTick() }
+            }
+            timer.tolerance = min(delay * 0.2, 2.0)
+            RunLoop.main.add(timer, forMode: .common)
+            monitorTimer = timer
+        }
     }
 
     private func stopMonitor() {
@@ -1051,13 +1111,14 @@ class VPNManager: ObservableObject {
         let active = connectedConnections
         guard !active.isEmpty else {
             stopMonitor()
-            if !live.isEmpty { live = [:] }
+            if !liveStore.live.isEmpty { liveStore.live = [:] }
             return
         }
 
         let now = Date()
         let counters = InterfaceCounters.read()
         let healthCheck = ConfigManager.shared.config.healthCheck
+        var nextLive = isPanelVisible ? liveStore.live : [:]
         for conn in active {
             if let interface = status(for: conn.server.id)?.interface, let sample = counters[interface] {
                 conn.traffic.update(rx: sample.rx, tx: sample.tx, at: now)
@@ -1065,14 +1126,23 @@ class VPNManager: ObservableObject {
             if healthCheck, !conn.probing, now >= conn.nextProbeAt {
                 startProbe(conn)
             }
-            publishLive(conn)
+            if isPanelVisible {
+                nextLive[conn.server.id] = TunnelLive(traffic: conn.traffic, health: conn.health)
+            }
+        }
+        if isPanelVisible, liveStore.live != nextLive {
+            liveStore.live = nextLive
+        }
+        if !isPanelVisible {
+            scheduleMonitor()
         }
     }
 
     private func publishLive(_ conn: TunnelConnection) {
+        guard isPanelVisible else { return }
         let value = TunnelLive(traffic: conn.traffic, health: conn.health)
-        guard live[conn.server.id] != value else { return }
-        live[conn.server.id] = value
+        guard liveStore.live[conn.server.id] != value else { return }
+        liveStore.live[conn.server.id] = value
     }
 
     /// Main thread: pings the tunnel off the main thread and hears back in `probeFinished`.
@@ -1158,6 +1228,7 @@ class VPNManager: ObservableObject {
             addLog(name, "Health check off: \(target) does not answer ping through this tunnel. Set a health check host in the server settings")
         }
         publishLive(conn)
+        if !isPanelVisible { scheduleMonitor() }
     }
 
     /// The tunnel is up but no longer passes traffic: restart it when auto-reconnect is on,
@@ -1191,6 +1262,7 @@ class VPNManager: ObservableObject {
             conn.nextProbeAt = min(conn.nextProbeAt, now.addingTimeInterval(Self.wakeSettleDelay))
             addLog(conn.server.name, "\(reason): checking the tunnel")
         }
+        if !isPanelVisible { scheduleMonitor() }
     }
 
     private func systemDidWake() {
@@ -1252,15 +1324,35 @@ class VPNManager: ObservableObject {
     // MARK: - Logs & notifications
 
     private func addLog(_ serverName: String, _ message: String) {
-        let timestamp = DateFormatter.localizedString(from: Date(), dateStyle: .none, timeStyle: .medium)
-        connectionLogs.append("[\(timestamp)] [\(serverName)] \(message)")
-        LogFile.shared.append("\(Self.fileTimestamp.string(from: Date())) [\(serverName)] \(message)")
+        addLogs(serverName, [message])
+    }
+
+    private func addLogs(_ serverName: String, _ messages: [String]) {
+        guard !messages.isEmpty else { return }
+        let now = Date()
+        let uiStamp = Self.uiTimestamp.string(from: now)
+        let fileStamp = Self.fileTimestamp.string(from: now)
+
+        var fileLines: [String] = []
+        fileLines.reserveCapacity(messages.count)
+        for message in messages {
+            connectionLogs.append("[\(uiStamp)] [\(serverName)] \(message)")
+            fileLines.append("\(fileStamp) [\(serverName)] \(message)")
+        }
+        LogFile.shared.append(fileLines)
 
         if connectionLogs.count > 500 {
             connectionLogs.removeFirst(connectionLogs.count - 500)
         }
         NotificationCenter.default.post(name: .vpnLogsChanged, object: nil)
     }
+
+    private static let uiTimestamp: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateStyle = .none
+        formatter.timeStyle = .medium
+        return formatter
+    }()
 
     private static let fileTimestamp: DateFormatter = {
         let formatter = DateFormatter()

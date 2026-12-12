@@ -39,6 +39,15 @@ struct KeychainStore {
         }
     }
 
+    /// Reads all stored passwords with a single Keychain access.
+    func readAll() -> [String: String] {
+        lock.withLock {
+            migrateIfNeeded()
+            if case .found(let all) = load() { return all }
+            return [:]
+        }
+    }
+
     /// Server ids that have a non-empty password, with a single Keychain read.
     func serverIDsWithPassword() -> Set<String> {
         lock.withLock {
@@ -228,6 +237,10 @@ struct KeychainHelper {
 
     static func read(for serverID: String) -> String? {
         store.read(for: serverID)
+    }
+
+    static func readAll() -> [String: String] {
+        store.readAll()
     }
 
     static func serverIDsWithPassword() -> Set<String> {

@@ -16,7 +16,7 @@ class ConfigManager {
         set { lock.lock(); storedConfig = newValue; lock.unlock() }
     }
     
-    static var configPath: URL {
+    nonisolated static var configPath: URL {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
         let appFolder = appSupport.appendingPathComponent("FortiBar")
         return appFolder.appendingPathComponent("config.json")
@@ -77,28 +77,26 @@ class ConfigManager {
         }
     }
     
-    func saveServers(_ servers: [VPNServer]) {
+    func updateConfig(_ mutate: (inout AppConfig) -> Void) {
         var newConfig = config
-        newConfig.servers = servers
+        mutate(&newConfig)
         saveConfig(newConfig)
+    }
+
+    func saveServers(_ servers: [VPNServer]) {
+        updateConfig { $0.servers = servers }
     }
     
     func saveOpenfortivpnPath(_ path: String) {
-        var newConfig = config
-        newConfig.openfortivpnPath = path
-        saveConfig(newConfig)
+        updateConfig { $0.openfortivpnPath = path }
     }
     
     func saveAllowMultipleConnections(_ allowed: Bool) {
-        var newConfig = config
-        newConfig.allowMultipleConnections = allowed
-        saveConfig(newConfig)
+        updateConfig { $0.allowMultipleConnections = allowed }
     }
     
     func saveHealthCheck(_ enabled: Bool) {
-        var newConfig = config
-        newConfig.healthCheck = enabled
-        saveConfig(newConfig)
+        updateConfig { $0.healthCheck = enabled }
     }
     
     func createDefaultConfig() {

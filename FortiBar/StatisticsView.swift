@@ -16,6 +16,7 @@ struct StatisticsView: View {
                 sessions: store.sessions + vpn.activeSessions(now: context.date),
                 days: days, now: context.date
             )
+            let dayLabels = Self.makeDayLabels(days: days, now: context.date)
             VStack(spacing: 0) {
                 if summaries.isEmpty {
                     emptyState
@@ -23,7 +24,7 @@ struct StatisticsView: View {
                     ScrollView {
                         VStack(spacing: 12) {
                             ForEach(summaries) { summary in
-                                ServerStatsCard(summary: summary, now: context.date)
+                                ServerStatsCard(summary: summary, dayLabels: dayLabels)
                             }
                         }
                         .padding(16)
@@ -64,11 +65,25 @@ struct StatisticsView: View {
         .padding(32)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
+    private static func makeDayLabels(days: Int, now: Date) -> [DayLabel] {
+        let calendar = Calendar.current
+        return (0..<days).map { index in
+            let day = calendar.date(byAdding: .day, value: index - (days - 1), to: now) ?? now
+            let short = String(day.formatted(.dateTime.weekday(.abbreviated)).prefix(2))
+            let full = day.formatted(.dateTime.weekday(.wide).day().month())
+            return DayLabel(short: short, full: full)
+        }
+    }
+}
+
+private struct DayLabel {
+    let short: String
+    let full: String
 }
 
 private struct ServerStatsCard: View {
     let summary: ServerStatsSummary
-    let now: Date
+    let dayLabels: [DayLabel]
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -93,7 +108,7 @@ private struct ServerStatsCard: View {
             .foregroundStyle(.secondary)
             .monospacedDigit()
 
-            DailyBars(values: summary.dailyConnected, now: now)
+            DailyBars(values: summary.dailyConnected, dayLabels: dayLabels)
         }
         .padding(12)
         .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
@@ -112,13 +127,14 @@ private struct ServerStatsCard: View {
 /// Connected time per day, one bar per day, a full bar being 24 hours.
 private struct DailyBars: View {
     let values: [TimeInterval]
-    let now: Date
+    let dayLabels: [DayLabel]
 
     private let barHeight: CGFloat = 34
 
     var body: some View {
         HStack(alignment: .bottom, spacing: 6) {
             ForEach(Array(values.enumerated()), id: \.offset) { index, seconds in
+                let label = index < dayLabels.count ? dayLabels[index] : DayLabel(short: "", full: "")
                 VStack(spacing: 4) {
                     ZStack(alignment: .bottom) {
                         RoundedRectangle(cornerRadius: 3, style: .continuous)
@@ -131,27 +147,14 @@ private struct DailyBars: View {
                         }
                     }
                     .frame(height: barHeight)
-                    .help(dayLabel(index) + ": " + CommandLineTool.duration(seconds))
+                    .help(label.full + ": " + CommandLineTool.duration(seconds))
 
-                    Text(weekday(index))
+                    Text(label.short)
                         .font(.system(size: 9))
                         .foregroundStyle(.secondary)
                 }
                 .frame(maxWidth: .infinity)
             }
         }
-    }
-
-    private func date(_ index: Int) -> Date {
-        Calendar.current.date(byAdding: .day, value: index - (values.count - 1), to: now) ?? now
-    }
-
-    private func weekday(_ index: Int) -> String {
-        let name = date(index).formatted(.dateTime.weekday(.abbreviated))
-        return String(name.prefix(2))
-    }
-
-    private func dayLabel(_ index: Int) -> String {
-        date(index).formatted(.dateTime.weekday(.wide).day().month())
     }
 }

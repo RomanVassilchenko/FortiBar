@@ -89,7 +89,7 @@ struct AppConfig: Codable {
     }
 }
 
-struct VPNServer: Codable, Identifiable, Hashable {
+nonisolated struct VPNServer: Codable, Identifiable, Hashable {
     let id: String
     let name: String
     let host: String
@@ -224,6 +224,61 @@ struct VPNServer: Codable, Identifiable, Hashable {
         )
     }
 
+    private nonisolated static let cidrRegex: NSRegularExpression = {
+        let octet = "(0|[1-9][0-9]{0,2})"
+        return try! NSRegularExpression(pattern: "^\(octet)(\\.\(octet)){3}/(0|[1-9][0-9]?)$")
+    }()
+
+    private nonisolated static let sha256Regex = try! NSRegularExpression(pattern: "^[0-9a-fA-F]{64}$")
+
+    nonisolated static func hasControlCharacters(_ value: String) -> Bool {
+        value.unicodeScalars.contains { CharacterSet.controlCharacters.contains($0) || CharacterSet.newlines.contains($0) }
+    }
+
+    /// Validates a server profile for both the UI editor and the CLI.
+    /// `previous`: the profile being edited; its icon is accepted as is even if no longer offered.
+    nonisolated func validate(previous: VPNServer? = nil) -> String? {
+        // These values end up as `key = value` lines in openfortivpn's config file:
+        // a line break would add options of its own (openfortivpn runs as root)
+        if name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return "Name cannot be empty"
+        }
+        if Self.hasControlCharacters(name) {
+            return "Name cannot contain control characters"
+        }
+        if host.isEmpty || host.contains(where: \.isWhitespace) || Self.hasControlCharacters(host) {
+            return "Host cannot be empty or contain spaces"
+        }
+        if host.hasPrefix("-") {
+            return "Host cannot start with \"-\""
+        }
+        if !(1...65535).contains(port) {
+            return "Port must be a number between 1 and 65535"
+        }
+        if username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return "Username cannot be empty"
+        }
+        if Self.hasControlCharacters(username) {
+            return "Username cannot contain control characters"
+        }
+        if let cert = trustedCert, !cert.isEmpty {
+            let range = NSRange(cert.startIndex..<cert.endIndex, in: cert)
+            if Self.sha256Regex.firstMatch(in: cert, range: range) == nil {
+                return "Certificate must be a SHA-256 digest (64 hex digits), or empty"
+            }
+        }
+        if let bad = staticRoutes.first(where: { !Self.isValidCIDR($0) }) {
+            return "Invalid route \"\(bad)\" — use CIDR notation like 10.20.30.0/24"
+        }
+        if let healthHost = healthCheckHost, !TunnelProbe.isValidHost(healthHost) {
+            return "Health check host must be a host name or an IPv4 address"
+        }
+        if let icon, icon != previous?.icon, !Self.iconChoices.contains(icon) {
+            return "Unknown icon \"\(icon)\": choose one of " + Self.iconChoices.joined(separator: ", ")
+        }
+        return nil
+    }
+
     /// Routes that passed the CIDR check: only these are ever handed to /sbin/route.
     var validatedStaticRoutes: [String] {
         staticRoutes.filter { Self.isValidCIDR($0) }
@@ -231,9 +286,9 @@ struct VPNServer: Codable, Identifiable, Hashable {
 
     /// Strict IPv4 CIDR check: a.b.c.d/n with plain decimal parts. ASCII digits only, and no
     /// leading zeros: inet_aton (used by /sbin/route) reads "010" as octal 8.
-    static func isValidCIDR(_ value: String) -> Bool {
-        let octet = "(0|[1-9][0-9]{0,2})"
-        guard value.range(of: "^\(octet)(\\.\(octet)){3}/(0|[1-9][0-9]?)$", options: .regularExpression) != nil else {
+    nonisolated static func isValidCIDR(_ value: String) -> Bool {
+        let range = NSRange(value.startIndex..<value.endIndex, in: value)
+        guard cidrRegex.firstMatch(in: value, range: range) != nil else {
             return false
         }
         let parts = value.split(separator: "/")

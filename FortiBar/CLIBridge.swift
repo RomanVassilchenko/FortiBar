@@ -1,5 +1,6 @@
 import Foundation
 import Combine
+import Darwin
 import os
 
 private let log = Logger(subsystem: "com.romanvassilchenko.FortiBar", category: "cli")
@@ -11,20 +12,20 @@ private let log = Logger(subsystem: "com.romanvassilchenko.FortiBar", category: 
 enum CLIProtocol {
     static let bundleIdentifier = "com.romanvassilchenko.FortiBar"
 
-    static var stateURL: URL {
+    nonisolated static var stateURL: URL {
         ConfigManager.configPath.deletingLastPathComponent().appendingPathComponent("state.json")
     }
 
-    static var logURL: URL {
+    nonisolated static var logURL: URL {
         FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Logs/FortiBar/fortibar.log")
     }
 
-    enum Action: String, Codable {
+    nonisolated enum Action: String, Codable {
         case connect, disconnect, disconnectAll = "disconnect-all", reloadConfig = "reload-config"
     }
 
-    struct State: Codable {
+    nonisolated struct State: Codable {
         var pid: Int32
         var updated: Date
         var allowMultipleConnections: Bool
@@ -32,7 +33,7 @@ enum CLIProtocol {
         /// Last failure per server id, so `connect` can report why it did not come up
         var errors: [String: ErrorEntry]
 
-        struct Tunnel: Codable {
+        nonisolated struct Tunnel: Codable {
             var id: String
             var name: String
             var state: String
@@ -42,20 +43,20 @@ enum CLIProtocol {
             var routes: [String]
         }
 
-        struct ErrorEntry: Codable {
+        nonisolated struct ErrorEntry: Codable {
             var message: String
             var date: Date
         }
     }
 
-    static func encoder() -> JSONEncoder {
+    nonisolated static func encoder() -> JSONEncoder {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
         encoder.dateEncodingStrategy = .iso8601
         return encoder
     }
 
-    static func decoder() -> JSONDecoder {
+    nonisolated static func decoder() -> JSONDecoder {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         return decoder
@@ -79,12 +80,16 @@ final class CLIBridge {
     private let vpn: VPNManager
     private var cancellables: Set<AnyCancellable> = []
     private var server: CLISocketServer?
+    private let stateQueue = DispatchQueue(label: "com.romanvassilchenko.FortiBar.cli-state", qos: .utility)
+    private var writeScheduled = false
+    private var stopped = false
 
     init(vpn: VPNManager) {
         self.vpn = vpn
     }
 
     func start() {
+        stopped = false
         // Before state.json: the CLI takes that file as the sign that commands are accepted
         let server = CLISocketServer(path: CLIProtocol.socketPath, handlerQueue: .main) { [weak self] request in
             MainActor.assumeIsolated {
@@ -98,27 +103,29 @@ final class CLIBridge {
             log.error("CLI command socket unavailable: \(String(describing: error), privacy: .public)")
         }
 
-        // @Published fires before the value changes: hop to the next main loop turn
+        // @Published fires before the value changes: coalesce mutations within a run loop turn
         vpn.$tunnels.map { _ in () }
             .merge(with: vpn.$lastErrors.map { _ in () })
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] in self?.writeState() }
+            .sink { [weak self] in self?.scheduleWriteState() }
             .store(in: &cancellables)
 
         NotificationCenter.default.publisher(for: .configChanged)
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in self?.writeState() }
+            .sink { [weak self] _ in self?.scheduleWriteState() }
             .store(in: &cancellables)
 
-        writeState()
+        writeStateNow()
     }
 
     /// Called on quit: no state file means "app not running" to the CLI.
     /// Only reached by the instance that started the bridge (see AppDelegate).
     func stop() {
+        stopped = true
+        cancellables.removeAll()
         server?.stop()
         server = nil
-        try? FileManager.default.removeItem(at: CLIProtocol.stateURL)
+        stateQueue.sync {
+            try? FileManager.default.removeItem(at: CLIProtocol.stateURL)
+        }
     }
 
     /// Runs one CLI command on the main queue. The outcome of connect and disconnect shows
@@ -159,7 +166,18 @@ final class CLIBridge {
         return .success
     }
 
-    private func writeState() {
+    private func scheduleWriteState() {
+        guard !stopped, !writeScheduled else { return }
+        writeScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.writeScheduled = false
+            guard !self.stopped else { return }
+            self.writeStateNow()
+        }
+    }
+
+    private func writeStateNow() {
         let state = CLIProtocol.State(
             pid: ProcessInfo.processInfo.processIdentifier,
             updated: Date(),
@@ -177,38 +195,97 @@ final class CLIBridge {
             },
             errors: vpn.lastErrors.mapValues { .init(message: $0.message, date: $0.date) }
         )
-        guard let data = try? CLIProtocol.encoder().encode(state) else { return }
-        try? data.write(to: CLIProtocol.stateURL, options: .atomic)
+        let url = CLIProtocol.stateURL
+        stateQueue.async {
+            guard let data = try? CLIProtocol.encoder().encode(state) else { return }
+            try? data.write(to: url, options: .atomic)
+        }
     }
 }
 
 /// Appends log lines to ~/Library/Logs/FortiBar/fortibar.log for `fortibar logs`.
-final class LogFile {
+nonisolated final class LogFile: @unchecked Sendable {
     static let shared = LogFile()
 
-    private let queue = DispatchQueue(label: "fortibar.logfile")
-    private let url = CLIProtocol.logURL
-    private let maxSize: UInt64 = 2_000_000
+    private let queue = DispatchQueue(label: "fortibar.logfile", qos: .utility)
+    private let url: URL
+    private let maxSize: UInt64
+    private var directoryReady = false
+    private var fileHandle: FileHandle?
+    private var openFileID: (dev: dev_t, ino: ino_t)?
+
+    init(url: URL = CLIProtocol.logURL, maxSize: UInt64 = 2_000_000) {
+        self.url = url
+        self.maxSize = maxSize
+    }
+
+    func flush() {
+        queue.sync {}
+    }
 
     func append(_ line: String) {
-        queue.async { [url, maxSize] in
-            let fm = FileManager.default
-            try? fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        append([line])
+    }
 
-            // Keep one previous file around instead of growing forever
-            if let size = (try? fm.attributesOfItem(atPath: url.path))?[.size] as? UInt64, size > maxSize {
-                let old = url.appendingPathExtension("1")
-                try? fm.removeItem(at: old)
-                try? fm.moveItem(at: url, to: old)
-            }
+    func append(_ lines: [String]) {
+        guard !lines.isEmpty else { return }
+        var payload = Data()
+        payload.reserveCapacity(lines.reduce(0) { $0 + $1.utf8.count + 1 })
+        for line in lines {
+            payload.append(contentsOf: line.utf8)
+            payload.append(0x0A)
+        }
+        queue.async { [self] in
+            writeBatch(payload)
+        }
+    }
+
+    private func writeBatch(_ data: Data) {
+        let fm = FileManager.default
+        if !directoryReady {
+            try? fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            directoryReady = true
+        }
+
+        var info = stat()
+        let exists = stat(url.path, &info) == 0
+
+        if exists && UInt64(max(0, info.st_size)) > maxSize {
+            closeHandle()
+            let old = url.appendingPathExtension("1")
+            try? fm.removeItem(at: old)
+            try? fm.moveItem(at: url, to: old)
+        } else if exists, let open = openFileID, (open.dev != info.st_dev || open.ino != info.st_ino) {
+            closeHandle()
+        } else if !exists {
+            closeHandle()
+        }
+
+        if fileHandle == nil {
             if !fm.fileExists(atPath: url.path) {
                 fm.createFile(atPath: url.path, contents: nil)
             }
             guard let handle = try? FileHandle(forWritingTo: url) else { return }
-            defer { try? handle.close() }
-            // Throwing API: the legacy write(_:) raises an Objective-C exception (crash) on e.g. a full disk
             _ = try? handle.seekToEnd()
-            try? handle.write(contentsOf: Data((line + "\n").utf8))
+            fileHandle = handle
+            var newInfo = stat()
+            if stat(url.path, &newInfo) == 0 {
+                openFileID = (newInfo.st_dev, newInfo.st_ino)
+            }
         }
+
+        guard let handle = fileHandle else { return }
+        do {
+            // Throwing API: the legacy write(_:) raises an Objective-C exception (crash) on e.g. a full disk
+            try handle.write(contentsOf: data)
+        } catch {
+            closeHandle()
+        }
+    }
+
+    private func closeHandle() {
+        try? fileHandle?.close()
+        fileHandle = nil
+        openFileID = nil
     }
 }

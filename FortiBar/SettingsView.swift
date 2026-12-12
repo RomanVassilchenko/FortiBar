@@ -83,10 +83,13 @@ struct SettingsView: View {
                 DispatchQueue.main.async { openEditor(request) }
             }
         }
-        .sheet(isPresented: $showingAddServer, onDismiss: { viewModel.loadServers() }) {
+        .onDisappear {
+            viewModel.flushPendingPathSave()
+        }
+        .sheet(isPresented: $showingAddServer) {
             ServerEditView(viewModel: viewModel, server: nil)
         }
-        .sheet(isPresented: $showingEditServer, onDismiss: { viewModel.loadServers() }) {
+        .sheet(isPresented: $showingEditServer) {
             if let server = selectedServer {
                 ServerEditView(viewModel: viewModel, server: server)
                     // A new form per server: opening another server while the sheet is up
@@ -193,7 +196,6 @@ struct SettingsView: View {
                     .onMove(perform: viewModel.moveServers)
                 }
                 .listStyle(.inset)
-                .id(viewModel.refreshID)
 
                 Divider()
 
@@ -695,6 +697,7 @@ struct ServerEditView: View {
     @State private var autoReconnect: Bool = false
     @State private var healthCheckHost: String = ""
     @State private var validationError: String?
+    @State private var saving = false
     
     var isEditing: Bool { server != nil }
     
@@ -786,14 +789,13 @@ struct ServerEditView: View {
                     dismiss()
                 }
                 .keyboardShortcut(.cancelAction)
+                .disabled(saving)
                 
                 Button(isEditing ? "Save" : "Add") {
-                    if validate(), saveServer() {
-                        dismiss()
-                    }
+                    saveServer()
                 }
                 .keyboardShortcut(.defaultAction)
-                .disabled(name.isEmpty || host.isEmpty || username.isEmpty)
+                .disabled(saving || name.isEmpty || host.isEmpty || username.isEmpty)
             }
             .padding(.horizontal, 20)
             .padding(.vertical, 14)
@@ -818,80 +820,23 @@ struct ServerEditView: View {
         }
     }
     
-    private func validate() -> Bool {
-        validationError = nil
-        
-        // Host, username, password and certificate become "key = value" lines of the
-        // openfortivpn config: a line break would inject further options
-        let trimmedHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmedHost.isEmpty || trimmedHost.contains(where: { $0.isWhitespace }) || Self.hasControlCharacters(trimmedHost) {
-            validationError = "Host cannot be empty or contain spaces"
-            return false
-        }
-        if trimmedHost.hasPrefix("-") {
-            validationError = "Host cannot start with \"-\""
-            return false
-        }
-
-        guard let portInt = Int(port.trimmingCharacters(in: .whitespaces)), portInt >= 1, portInt <= 65535 else {
-            validationError = "Port must be a number between 1 and 65535"
-            return false
-        }
-
-        if name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            validationError = "Name cannot be empty"
-            return false
-        }
-
-        let trimmedUser = username.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmedUser.isEmpty {
-            validationError = "Username cannot be empty"
-            return false
-        }
-        if Self.hasControlCharacters(trimmedUser) {
-            validationError = "Username cannot contain line breaks"
-            return false
-        }
-
-        if Self.hasControlCharacters(password) {
-            validationError = "Password cannot contain line breaks"
-            return false
-        }
-
-        let cert = trustedCert.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !cert.isEmpty, cert.range(of: #"^[0-9a-fA-F]{64}$"#, options: .regularExpression) == nil {
-            validationError = "Certificate must be a SHA-256 digest (64 hex digits), or empty"
-            return false
-        }
-
-        let healthHost = healthCheckHost.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !healthHost.isEmpty, !TunnelProbe.isValidHost(healthHost) {
-            validationError = "Health check host must be a host name or an IPv4 address"
-            return false
-        }
-
-        for cidr in parsedRoutes where !VPNServer.isValidCIDR(cidr) {
-            validationError = "Invalid route \"\(cidr)\" — use CIDR notation like 10.20.30.0/24"
-            return false
-        }
-
-        return true
-    }
-
-    private static func hasControlCharacters(_ value: String) -> Bool {
-        value.unicodeScalars.contains { CharacterSet.controlCharacters.contains($0) || CharacterSet.newlines.contains($0) }
-    }
-    
     private var parsedRoutes: [String] {
         staticRoutes
             .components(separatedBy: .newlines)
             .map { $0.trimmingCharacters(in: .whitespaces) }
             .filter { !$0.isEmpty }
     }
-    
-    /// Returns false (with `validationError` set) when the password could not be stored.
-    private func saveServer() -> Bool {
-        let portInt = Int(port.trimmingCharacters(in: .whitespaces)) ?? 443
+
+    /// Validates the form, writes any password change to the Keychain off the main thread,
+    /// then updates the server list and dismisses the sheet.
+    private func saveServer() {
+        validationError = nil
+
+        if VPNServer.hasControlCharacters(password) {
+            validationError = "Password cannot contain line breaks"
+            return
+        }
+
         // The profile as saved now: it may have changed since the editor opened
         let current = server.flatMap { old in ConfigManager.shared.config.servers.first { $0.id == old.id } }
 
@@ -905,20 +850,16 @@ struct ServerEditView: View {
             cert = formCert.isEmpty ? nil : formCert
         }
 
-        // A plaintext password from an old config file is never written back: it moves to the
-        // Keychain (unless one is saved there or given now) and is dropped from config.json
-        var plaintextPassword = (current ?? server)?.password.flatMap { $0.isEmpty ? nil : $0 }
-        if let plain = plaintextPassword, let id = server?.id,
-           !password.isEmpty || KeychainHelper.read(for: id) != nil || KeychainHelper.save(password: plain, for: id) {
-            plaintextPassword = nil
-        }
+        let trimmedPort = port.trimmingCharacters(in: .whitespaces)
+        let portInt = Int(trimmedPort) ?? -1
+        let existingPlaintext = (current ?? server)?.password.flatMap { $0.isEmpty ? nil : $0 }
 
-        let newServer = VPNServer(
+        let candidate = VPNServer(
             name: name.trimmingCharacters(in: .whitespacesAndNewlines),
             host: host.trimmingCharacters(in: .whitespacesAndNewlines),
             port: portInt,
             username: username.trimmingCharacters(in: .whitespacesAndNewlines),
-            password: plaintextPassword,
+            password: existingPlaintext,
             trustedCert: cert,
             icon: icon,
             id: server?.id,
@@ -928,18 +869,70 @@ struct ServerEditView: View {
             autoReconnect: autoReconnect,
             healthCheckHost: healthCheckHost.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
         )
-        
-        if !password.isEmpty, !KeychainHelper.save(password: password, for: newServer.id) {
-            validationError = "Could not save the password in the Keychain"
-            return false
+
+        if let problem = candidate.validate(previous: server) {
+            validationError = problem
+            return
         }
 
-        if let existingServer = server {
-            viewModel.updateServer(existingServer, with: newServer)
-        } else {
-            viewModel.addServer(newServer)
+        let newPassword = password
+        let editingServer = server
+        let needsKeychain = !newPassword.isEmpty || (existingPlaintext != nil && editingServer != nil)
+
+        if !needsKeychain {
+            commitServer(candidate, existing: editingServer, passwordChanged: false)
+            return
         }
-        return true
+
+        saving = true
+        DispatchQueue.global(qos: .userInitiated).async {
+            // A plaintext password from an old config file is never written back: it moves to the
+            // Keychain (unless one is saved there or given now) and is dropped from config.json
+            var remainingPlaintext = existingPlaintext
+            if let plain = remainingPlaintext, let id = editingServer?.id,
+               !newPassword.isEmpty || KeychainHelper.read(for: id) != nil || KeychainHelper.save(password: plain, for: id) {
+                remainingPlaintext = nil
+            }
+
+            var savedOK = true
+            if !newPassword.isEmpty {
+                savedOK = KeychainHelper.save(password: newPassword, for: candidate.id)
+            }
+
+            let finalServer = remainingPlaintext == candidate.password ? candidate : VPNServer(
+                name: candidate.name,
+                host: candidate.host,
+                port: candidate.port,
+                username: candidate.username,
+                password: remainingPlaintext,
+                trustedCert: candidate.trustedCert,
+                icon: candidate.icon,
+                id: candidate.id,
+                noRoutesDNS: candidate.noRoutesDNS,
+                staticRoutes: candidate.staticRoutes,
+                autoConnect: candidate.autoConnect,
+                autoReconnect: candidate.autoReconnect,
+                healthCheckHost: candidate.healthCheckHost
+            )
+
+            DispatchQueue.main.async {
+                saving = false
+                guard savedOK else {
+                    validationError = "Could not save the password in the Keychain"
+                    return
+                }
+                commitServer(finalServer, existing: editingServer, passwordChanged: true)
+            }
+        }
+    }
+
+    private func commitServer(_ newServer: VPNServer, existing: VPNServer?, passwordChanged: Bool) {
+        if let existing {
+            viewModel.updateServer(existing, with: newServer, passwordChanged: passwordChanged)
+        } else {
+            viewModel.addServer(newServer, passwordChanged: passwordChanged)
+        }
+        dismiss()
     }
 }
 
@@ -950,14 +943,7 @@ class SettingsViewModel: ObservableObject {
     /// Servers without a saved password, cached so rows do not hit the Keychain on every redraw
     @Published private(set) var serversWithoutPassword: Set<String> = []
     @Published var logs: [String] = []
-    @Published var refreshID = UUID()
-    @Published var openfortivpnPath: String = "" {
-        didSet {
-            if !isApplyingStoredValues, oldValue != openfortivpnPath {
-                ConfigManager.shared.saveOpenfortivpnPath(openfortivpnPath)
-            }
-        }
-    }
+    @Published var openfortivpnPath: String = ""
     @Published var allowMultipleConnections: Bool = false {
         didSet {
             if !isApplyingStoredValues, oldValue != allowMultipleConnections {
@@ -1018,13 +1004,17 @@ class SettingsViewModel: ObservableObject {
         refreshSudoersStatus()
         refreshCLIStatus()
 
-        // The path is saved on every keystroke, so wait for typing to settle before asking sudo
+        // Wait for typing to settle before writing config.json and asking sudo
         pathObserver = $openfortivpnPath
             .dropFirst()
             .removeDuplicates()
             .debounce(for: .milliseconds(600), scheduler: RunLoop.main)
-            .sink { [weak self] _ in
-                self?.refreshSudoersStatus()
+            .sink { [weak self] path in
+                guard let self, !self.isApplyingStoredValues else { return }
+                if path != ConfigManager.shared.config.openfortivpnPath {
+                    ConfigManager.shared.saveOpenfortivpnPath(path)
+                }
+                self.refreshSudoersStatus()
             }
 
         reloadObserver = NotificationCenter.default.addObserver(
@@ -1035,7 +1025,6 @@ class SettingsViewModel: ObservableObject {
             guard let self = self else { return }
             let config = ConfigManager.shared.config
             self.loadServers()
-            self.refreshID = UUID()
             self.applyStoredValues {
                 self.allowMultipleConnections = config.allowMultipleConnections
                 self.healthCheck = config.healthCheck
@@ -1055,6 +1044,11 @@ class SettingsViewModel: ObservableObject {
     deinit {
         [logsObserver, reloadObserver].compactMap { $0 }.forEach(NotificationCenter.default.removeObserver)
     }
+
+    func flushPendingPathSave() {
+        guard !isApplyingStoredValues, openfortivpnPath != ConfigManager.shared.config.openfortivpnPath else { return }
+        ConfigManager.shared.saveOpenfortivpnPath(openfortivpnPath)
+    }
     
     private func applyStoredValues(_ apply: () -> Void) {
         isApplyingStoredValues = true
@@ -1063,7 +1057,6 @@ class SettingsViewModel: ObservableObject {
     }
 
     func loadServers() {
-        servers = []
         servers = ConfigManager.shared.config.servers
         refreshPasswordState()
     }
@@ -1093,40 +1086,49 @@ class SettingsViewModel: ObservableObject {
         logs = []
     }
     
-    func addServer(_ server: VPNServer) {
+    func addServer(_ server: VPNServer, passwordChanged: Bool = true) {
         servers.append(server)
-        saveConfig()
-        refreshID = UUID()
+        if !passwordChanged {
+            serversWithoutPassword.insert(server.id)
+        }
+        saveConfig(refreshPasswords: passwordChanged)
     }
     
-    func updateServer(_ oldServer: VPNServer, with newServer: VPNServer) {
+    func updateServer(_ oldServer: VPNServer, with newServer: VPNServer, passwordChanged: Bool = true) {
         if let index = servers.firstIndex(where: { $0.id == oldServer.id }) {
             servers[index] = newServer
-            saveConfig()
-            refreshID = UUID()
+            saveConfig(refreshPasswords: passwordChanged)
         }
     }
     
     func deleteServers(at offsets: IndexSet) {
-        for index in offsets {
-            KeychainHelper.delete(for: servers[index].id)
-        }
+        let deletedIDs = offsets.map { servers[$0].id }
         servers.remove(atOffsets: offsets)
-        saveConfig()
-        refreshID = UUID()
+        serversWithoutPassword.subtract(deletedIDs)
+        saveConfig(refreshPasswords: false)
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            for id in deletedIDs {
+                KeychainHelper.delete(for: id)
+            }
+        }
     }
     
     func moveServers(from source: IndexSet, to destination: Int) {
         servers.move(fromOffsets: source, toOffset: destination)
-        saveConfig()
+        saveConfig(refreshPasswords: false, refreshSudoers: false)
     }
     
-    private func saveConfig() {
+    private func saveConfig(refreshPasswords: Bool = true, refreshSudoers: Bool = true) {
         ConfigManager.shared.saveServers(servers)
-        refreshPasswordState()
+        if refreshPasswords {
+            refreshPasswordState()
+        }
         NotificationCenter.default.post(name: .configChanged, object: nil)
         // Static routes added or removed change what the sudo rule must allow
-        refreshSudoersStatus()
+        if refreshSudoers {
+            refreshSudoersStatus()
+        }
     }
     
     // MARK: - Administrator Permission

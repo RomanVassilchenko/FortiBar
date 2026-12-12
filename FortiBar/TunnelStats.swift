@@ -60,13 +60,18 @@ nonisolated enum StatsCalculator {
     ) -> [ServerStatsSummary] {
         let today = calendar.startOfDay(for: now)
         guard days > 0, let windowStart = calendar.date(byAdding: .day, value: -(days - 1), to: today) else { return [] }
-        let dayStarts: [Date] = (0..<days).compactMap { calendar.date(byAdding: .day, value: $0, to: windowStart) }
-        guard dayStarts.count == days else { return [] }
+        let dayBounds: [Date] = (0...days).compactMap { calendar.date(byAdding: .day, value: $0, to: windowStart) }
+        guard dayBounds.count == days + 1 else { return [] }
 
         var byServer: [String: ServerStatsSummary] = [:]
         var order: [String] = []
 
-        for session in sessions.sorted(by: { $0.start < $1.start }) where session.end > windowStart && session.start <= now {
+        // Filter before sorting so 90 days of history are not sorted just to inspect the last week
+        let overlapping = sessions
+            .filter { $0.end > windowStart && $0.start <= now }
+            .sorted { $0.start < $1.start }
+
+        for session in overlapping {
             var summary = byServer[session.serverID] ?? ServerStatsSummary(
                 serverID: session.serverID, serverName: session.serverName,
                 dailyConnected: Array(repeating: 0, count: days)
@@ -79,10 +84,9 @@ nonisolated enum StatsCalculator {
             summary.rxBytes += session.rxBytes
             summary.txBytes += session.txBytes
 
-            for (index, dayStart) in dayStarts.enumerated() {
-                let dayEnd = index + 1 < dayStarts.count
-                    ? dayStarts[index + 1]
-                    : (calendar.date(byAdding: .day, value: 1, to: dayStart) ?? dayStart)
+            for index in 0..<days {
+                let dayStart = dayBounds[index]
+                let dayEnd = dayBounds[index + 1]
                 let overlap = min(session.end, dayEnd).timeIntervalSince(max(session.start, dayStart))
                 if overlap > 0 {
                     summary.dailyConnected[index] += overlap

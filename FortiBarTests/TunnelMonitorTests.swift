@@ -113,6 +113,12 @@ struct TunnelProbeTests {
         #expect(latency != nil)
     }
 
+    @Test func pingFailsFastForUnknownInterfaceAndInvalidLookupIP() {
+        #expect(TunnelProbe.ping(host: "127.0.0.1", interface: "ppp999") == nil)
+        #expect(InterfaceCounters.pppInterface(forLocalIPv4: "not-an-ip") == nil)
+        #expect(TunnelProbe.peerAddress(of: "lo0") == nil)
+    }
+
     @Test func aHungHelperIsStoppedByTheTimeout() {
         let result = Subprocess.run("/bin/sleep", ["30"], timeout: 0.3)
         #expect(result.status == -2)
@@ -259,6 +265,7 @@ struct KeychainStoreTests {
 
         #expect(store.save(password: "two", for: "b"))
         #expect(store.read(for: "a") == "one" && store.read(for: "b") == "two")
+        #expect(store.readAll() == ["a": "one", "b": "two"])
         #expect(store.serverIDsWithPassword() == ["a", "b"])
 
         #expect(store.save(password: "changed", for: "a"))

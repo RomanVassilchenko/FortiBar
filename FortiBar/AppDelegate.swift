@@ -1,7 +1,7 @@
 import Cocoa
 import SwiftUI
 
-class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDelegate {
     private var statusItem: NSStatusItem!
     private var vpnManager = VPNManager.shared
     private var configManager = ConfigManager.shared
@@ -113,12 +113,13 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     // MARK: - Menu Bar Panel
 
     private func setupPopover() {
-        let controller = NSHostingController(rootView: MenuPanelView(model: panelModel, vpn: vpnManager))
+        let controller = NSHostingController(rootView: MenuPanelView(model: panelModel, vpn: vpnManager, liveStore: vpnManager.liveStore))
         // Let the popover follow the SwiftUI content height (servers, banner)
         controller.sizingOptions = .preferredContentSize
         popover.contentViewController = controller
         popover.behavior = .transient
         popover.animates = true
+        popover.delegate = self
     }
 
     @objc private func statusItemClicked() {
@@ -139,11 +140,16 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         // The rule may have changed outside the app since the last check
         panelModel.refreshSudoersStatus()
+        vpnManager.setPanelVisible(true)
 
         // Activate so the panel's keyboard shortcuts (⌘D, ⌘,, ⌘Q) work right away
         NSApp.activate(ignoringOtherApps: true)
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         popover.contentViewController?.view.window?.makeKey()
+    }
+
+    func popoverDidClose(_ notification: Notification) {
+        vpnManager.setPanelVisible(false)
     }
 
     /// Right click keeps a plain menu for quick access.

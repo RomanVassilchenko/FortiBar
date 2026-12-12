@@ -338,16 +338,14 @@ extension CommandLineTool {
             }
         }
 
-        if let enabled = enabled ?? nil {
-            ConfigManager.shared.saveAllowMultipleConnections(enabled)
+        if enabled != nil || path != nil || healthCheck != nil {
+            ConfigManager.shared.updateConfig { config in
+                if let enabled = enabled ?? nil { config.allowMultipleConnections = enabled }
+                if let path { config.openfortivpnPath = path }
+                if let healthCheck = healthCheck ?? nil { config.healthCheck = healthCheck }
+            }
+            configChanged()
         }
-        if let path = path {
-            ConfigManager.shared.saveOpenfortivpnPath(path)
-        }
-        if let healthCheck = healthCheck ?? nil {
-            ConfigManager.shared.saveHealthCheck(healthCheck)
-        }
-        if enabled != nil || path != nil || healthCheck != nil { configChanged() }
 
         let config = ConfigManager.shared.config
         if json {
@@ -407,30 +405,7 @@ extension CommandLineTool {
 
     /// `previous`: the profile being edited; its icon is accepted as is even if no longer offered.
     static func validate(_ server: VPNServer, previous: VPNServer? = nil) -> String? {
-        // These values end up as `key = value` lines in openfortivpn's config file:
-        // a line break would add options of its own (openfortivpn runs as root)
-        let hasControl: (String) -> Bool = { $0.unicodeScalars.contains { CharacterSet.controlCharacters.contains($0) } }
-        if server.name.isEmpty { return "name cannot be empty" }
-        if hasControl(server.name) { return "name cannot contain control characters" }
-        if server.host.isEmpty || server.host.contains(where: \.isWhitespace) || hasControl(server.host) {
-            return "host cannot be empty or contain spaces"
-        }
-        if !(1...65535).contains(server.port) { return "port must be a number between 1 and 65535" }
-        if server.username.trimmingCharacters(in: .whitespaces).isEmpty { return "user cannot be empty" }
-        if hasControl(server.username) { return "user cannot contain control characters" }
-        if let cert = server.trustedCert, cert.contains(where: \.isWhitespace) || hasControl(cert) {
-            return "certificate digest cannot contain spaces"
-        }
-        if let bad = server.staticRoutes.first(where: { !VPNServer.isValidCIDR($0) }) {
-            return "invalid route \"\(bad)\": use CIDR notation like 10.20.30.0/24"
-        }
-        if let host = server.healthCheckHost, !TunnelProbe.isValidHost(host) {
-            return "invalid health check host \"\(host)\": use a host name or an IPv4 address"
-        }
-        if let icon = server.icon, icon != previous?.icon, !VPNServer.iconChoices.contains(icon) {
-            return "unknown icon \"\(icon)\": choose one of " + VPNServer.iconChoices.joined(separator: ", ")
-        }
-        return nil
+        server.validate(previous: previous)
     }
 
     /// `--password` prompts without echo, `--password-stdin` reads one line from stdin.
@@ -488,7 +463,7 @@ extension CommandLineTool {
         return value
     }
 
-    static func parseBool(_ value: String) -> Bool? {
+    nonisolated static func parseBool(_ value: String) -> Bool? {
         switch value.lowercased() {
         case "on", "yes", "true", "1": return true
         case "off", "no", "false", "0": return false
