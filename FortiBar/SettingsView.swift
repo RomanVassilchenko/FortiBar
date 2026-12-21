@@ -262,13 +262,11 @@ struct SettingsView: View {
             }
             
             Section("How it works") {
-                Text("openfortivpn needs root to create the VPN tunnel. FortiBar adds a sudo rule so it can start without asking for your password every time.")
+                Text("openfortivpn needs root to create the VPN tunnel. FortiBar installs a small root-owned helper and a sudo rule for it, so the tunnel starts without asking for your password every time.")
                     .font(.callout)
-                Text("Servers with static routes also need /sbin/route, limited to routes through ppp interfaces.")
+                Text("The helper only starts openfortivpn with the settings FortiBar uses, stops its own tunnel processes and adds routes through ppp interfaces. It runs its own copy of openfortivpn: after upgrading openfortivpn, click Update to use the new version.")
                     .font(.callout)
-                Text("The rule also allows /bin/kill -KILL, used only to stop an openfortivpn that hangs on disconnect.")
-                    .font(.callout)
-                Text("Any app running as your user gains the same ability. Remove the rule if you stop using FortiBar.")
+                Text("Other apps running as your user can start or stop FortiBar's tunnels, but cannot run anything else as root.")
                     .font(.callout)
                     .foregroundColor(.secondary)
             }
@@ -279,19 +277,13 @@ struct SettingsView: View {
     private var sudoersActions: AnyView? {
         let busy = viewModel.sudoersBusy
         switch viewModel.sudoersStatus {
-        case .routesMissing, .forceStopMissing:
-            return AnyView(
-                Button("Update…") { viewModel.setUpSudoers() }
-                    .keyboardShortcut(.defaultAction)
-                    .disabled(busy)
-            )
         case .missing:
             return AnyView(
                 Button("Set Up…") { viewModel.setUpSudoers() }
                     .keyboardShortcut(.defaultAction)
                     .disabled(busy)
             )
-        case .legacyRule, .outdated:
+        case .outdated, .openfortivpnChanged:
             return AnyView(HStack {
                 Button("Remove") { viewModel.removeSudoers() }
                     .disabled(busy)
@@ -308,15 +300,15 @@ struct SettingsView: View {
             return AnyView(
                 Button("Open General") { selectedTab = .general }
             )
-        default:
+        case .none:
             return nil
         }
     }
     
     private var sudoersIcon: String {
         switch viewModel.sudoersStatus {
-        case .managed, .external: return "checkmark.shield.fill"
-        case .legacyRule, .outdated, .missing, .routesMissing, .forceStopMissing: return "exclamationmark.shield.fill"
+        case .managed, .openfortivpnChanged: return "checkmark.shield.fill"
+        case .outdated, .missing: return "exclamationmark.shield.fill"
         case .binaryNotFound: return "xmark.shield.fill"
         case .none: return "shield"
         }
@@ -324,8 +316,8 @@ struct SettingsView: View {
     
     private var sudoersTint: Color {
         switch viewModel.sudoersStatus {
-        case .managed, .external: return .green
-        case .legacyRule, .outdated, .missing, .routesMissing, .forceStopMissing: return .orange
+        case .managed, .openfortivpnChanged: return .green
+        case .outdated, .missing: return .orange
         case .binaryNotFound: return .red
         case .none: return .secondary
         }
@@ -335,28 +327,21 @@ struct SettingsView: View {
         switch viewModel.sudoersStatus {
         case .none: return "Checking…"
         case .managed: return "openfortivpn can start without a password"
-        case .external: return "Allowed by a rule you added manually"
-        case .legacyRule: return "The rule uses the old OpenFortiMac name"
-        case .outdated: return "The rule points to a different openfortivpn"
+        case .openfortivpnChanged: return "A different openfortivpn is installed"
+        case .outdated: return "Set up by an earlier version: update it"
         case .missing: return "Not set up: connections will fail"
-        case .routesMissing: return "Static routes need an updated rule"
-        case .forceStopMissing: return "Update the rule to stop hung tunnels"
         case .binaryNotFound: return "openfortivpn not found"
         }
     }
     
     private var sudoersStatusDetail: String? {
         switch viewModel.sudoersStatus {
-        case .managed, .outdated:
-            return SudoersManager.rulePath
-        case .legacyRule:
-            return "\(LegacyMigration.legacySudoersRulePath) → \(SudoersManager.rulePath)"
-        case .external:
-            return "Not managed by FortiBar (e.g. /etc/sudoers.d/openfortivpn)"
-        case .routesMissing:
-            return "A server adds static routes: allow /sbin/route for ppp interfaces"
-        case .forceStopMissing:
-            return "Allows /bin/kill -KILL, so an openfortivpn that ignores Disconnect can be stopped"
+        case .managed:
+            return SudoersManager.helperDirectory
+        case .openfortivpnChanged:
+            return "Click Update to use \(viewModel.resolvedOpenfortivpnPath ?? "it")"
+        case .outdated:
+            return "The new helper replaces the old sudo rule (\(SudoersManager.rulePath))"
         case .missing:
             return viewModel.resolvedOpenfortivpnPath
         case .binaryNotFound:

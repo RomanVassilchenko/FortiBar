@@ -58,44 +58,95 @@ struct FailureParsingTests {
 }
 
 struct SudoersAndRoutesTests {
-    @Test func ruleAllowsOnlyTheBinaryUnlessRoutesAreNeeded() {
-        let plain = SudoersManager.ruleContent(user: "me", binaryPath: "/opt/homebrew/bin/openfortivpn", includeRoutes: false)
-        #expect(plain == [
-            "me ALL = (root) NOPASSWD: /opt/homebrew/bin/openfortivpn",
-            "me ALL = (root) NOPASSWD: /bin/kill -KILL [1-9][0-9], /bin/kill -KILL [1-9][0-9][0-9], "
-                + "/bin/kill -KILL [1-9][0-9][0-9][0-9], /bin/kill -KILL [1-9][0-9][0-9][0-9][0-9]",
-        ])
-        let withRoutes = SudoersManager.ruleContent(user: "me", binaryPath: "/opt/homebrew/bin/openfortivpn", includeRoutes: true)
-        #expect(withRoutes.count == 3 && withRoutes[2].contains("/sbin/route -n add -net * -interface ppp*"))
+    @Test func ruleAllowsOnlyTheHelper() {
+        #expect(SudoersManager.ruleContent(user: "me")
+            == "me ALL = (root) NOPASSWD: /Library/PrivilegedHelperTools/com.romanvassilchenko.FortiBar/fortibar-helper")
+        #expect(SudoersManager.helperArguments(["stop", "42"])
+            == ["-n", "/Library/PrivilegedHelperTools/com.romanvassilchenko.FortiBar/fortibar-helper", "stop", "42"])
     }
 
-    @Test func forceStopRuleHasNoSpaceCrossingWildcard() {
-        // A sudoers "*" also matches spaces: "kill -KILL 1 -1" would kill every process
-        for command in SudoersManager.forceStopCommands {
-            #expect(command.hasPrefix("/bin/kill -KILL [1-9]"))
-            #expect(!command.contains("*") && !command.contains("?"))
+    @Test func installScriptCarriesTheHelperAndTheRule() throws {
+        let script = SudoersManager.installScript(user: "me", binaryPath: "/opt/homebrew/bin/openfortivpn")
+        let encoded = Data(SudoersManager.helperScript.utf8).base64EncodedString()
+        #expect(script.contains("'\(encoded)'"))
+        #expect(script.contains("'me ALL = (root) NOPASSWD: \(SudoersManager.helperPath)'"))
+        #expect(script.contains("/bin/cp '/opt/homebrew/bin/openfortivpn'"))
+        // Parses as shell
+        let result = Subprocess.run("/bin/sh", ["-n", "-c", script])
+        #expect(result.status == 0, "\(result.output)")
+    }
+
+    /// Runs the helper script as the current user: the checks happen before anything needs root.
+    private func helper(_ arguments: [String], stdin: String = "") throws -> (status: Int32, output: String) {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("fortibar-helper-\(UUID().uuidString)")
+        try SudoersManager.helperScript.write(to: url, atomically: true, encoding: .utf8)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/sh")
+        process.arguments = [url.path] + arguments
+        let input = Pipe(), output = Pipe()
+        input.fileHandleForWriting.write(Data(stdin.utf8))
+        try input.fileHandleForWriting.close()
+        process.standardInput = input
+        process.standardOutput = output
+        process.standardError = output
+        try process.run()
+        let data = output.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        return (process.terminationStatus, String(decoding: data, as: UTF8.self))
+    }
+
+    @Test func helperReportsItsVersion() throws {
+        let result = try helper(["version"])
+        #expect(result.status == 0)
+        #expect(result.output == "fortibar-helper \(SudoersManager.helperVersion)\n")
+    }
+
+    @Test func helperRefusesConfigurationKeysThatRunCode() throws {
+        let base = "host = vpn.example.com\nport = 443\nusername = me\npassword = p@ss = word"
+        for extra in ["pppd-plugin = /tmp/evil.so", "pinentry = /tmp/evil", "user-key = /tmp/k", "#host = x",
+                      " host = x", "host=x", "password\t= x"] {
+            let result = try helper(["connect"], stdin: base + "\n" + extra)
+            #expect(result.status == 2 && result.output.contains("unsupported line"), "\(extra): \(result.output)")
         }
-        // The probe pid matches the longest pattern
-        #expect(String(SudoersManager.forceStopProbePID).count == SudoersManager.forceStopCommands.count + 1)
+        let noHost = try helper(["connect"], stdin: "username = me\npassword = x")
+        #expect(noHost.status == 2 && noHost.output.contains("no host"))
     }
 
-    @Test func forceStopProbeClassification() {
-        #expect(SudoersManager.forceStopProbeSucceeded(status: 1, output: "kill: 99999: No such process\n"))
-        #expect(SudoersManager.forceStopProbeSucceeded(status: 0, output: ""))
-        #expect(!SudoersManager.forceStopProbeSucceeded(status: 1, output: "sudo: a password is required\n"))
-        #expect(!SudoersManager.forceStopProbeSucceeded(status: 1, output: "Sorry, user me is not allowed to execute '/bin/kill -KILL 99999' as root on mac.\n"))
-        #expect(!SudoersManager.forceStopProbeSucceeded(status: 1, output: "sudo: me may not run sudo on mac\n"))
-        // Unknown failures (e.g. sudo missing) are not evidence that the rule works
-        #expect(!SudoersManager.forceStopProbeSucceeded(status: -1, output: "The file doesn't exist."))
-    }
-
-    @Test func forceStopArgumentsOnlyForAllowedPIDs() {
-        #expect(SudoersManager.forceStopArguments(pid: 4242) == ["-n", "/bin/kill", "-KILL", "4242"])
-        #expect(SudoersManager.forceStopArguments(pid: 10) != nil)
-        #expect(SudoersManager.forceStopArguments(pid: 99_998) != nil)
-        for pid: Int32 in [-1, 0, 1, 9, 99_999, 100_000, .max] {
-            #expect(SudoersManager.forceStopArguments(pid: pid) == nil)
+    @Test func helperPassesTheConfigurationFortiBarWrites() throws {
+        let config = "host = vpn.example.com\nport = 443\nusername = me\npassword = $(touch /tmp/x) `id` \\ ' \"\ntrusted-cert = \(String(repeating: "a", count: 64))"
+        for arguments in [["connect"], ["connect", "--no-routes", "--no-dns"]] {
+            // Past the checks it execs the installed copy (absent or not root here): never our refusal
+            let result = try helper(arguments, stdin: config)
+            #expect(!result.output.contains("fortibar-helper:"), "\(arguments): \(result.output)")
         }
+    }
+
+    @Test func helperRefusesOtherOpenfortivpnOptions() throws {
+        for arguments in [["connect", "--pppd-plugin=/tmp/evil.so"], ["connect", "--no-dns"], ["connect", "-c", "/tmp/x"]] {
+            let result = try helper(arguments, stdin: "host = x")
+            #expect(result.status == 2, "\(arguments)")
+        }
+    }
+
+    @Test func helperStopsOnlyTunnelProcesses() throws {
+        let own = try helper(["stop", String(ProcessInfo.processInfo.processIdentifier)])
+        #expect(own.status == SudoersManager.helperRefusedStatus)
+        for pid in ["0", "-1", "1 2", "12abc", "", "99999999"] {
+            #expect(try helper(["stop", pid]).status == 2, "\(pid)")
+        }
+        #expect(try helper(["stop", "1", "2"]).status == 2)
+    }
+
+    @Test func helperChecksRoutes() throws {
+        for arguments in [["route", "flush", "10.0.0.0/8", "ppp0"], ["route", "add", "10.0.0.0/8", "en0"],
+                          ["route", "add", "10.0.0.0/8\n-ifscope", "ppp0"], ["route", "add", "default", "ppp0"],
+                          ["route", "add", "10.0.0.0/8", "ppp0", "extra"]] {
+            #expect(try helper(arguments).status == 2, "\(arguments)")
+        }
+        // Accepted: route itself then fails without root, with its own message
+        let valid = try helper(["route", "delete", "192.0.2.0/24", "ppp999"])
+        #expect(!valid.output.contains("fortibar-helper:"))
     }
 
     @Test func parsesPgrepOutput() {
