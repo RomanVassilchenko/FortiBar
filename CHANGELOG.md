@@ -1,5 +1,18 @@
 # Changelog
 
+## v1.9.0
+
+### Security
+- openfortivpn no longer runs as root straight from Homebrew. FortiBar installs a root-owned helper in `/Library/PrivilegedHelperTools/com.romanvassilchenko.FortiBar` with its own copy of openfortivpn and OpenSSL, and the sudo rule allows only that helper. The old rule let any process running as your user get root without a password: openfortivpn accepts options that load programs (`--pppd-plugin`, `pinentry`), and Homebrew's binaries, libraries and OpenSSL config are writable by your user. The helper accepts only the config keys and options FortiBar uses, kills only its own tunnel processes and adds only IPv4 routes through ppp interfaces. **After updating, open Settings › Permission and click Update… once** (or run `fortibar permission update`); connections wait for it
+- The password is passed to the helper on stdin and never written to a temporary file
+
+### Fixed
+- No more reconnect storms while the Mac sleeps: reconnects and the health check pause from sleep until wake-up, including Power Nap dark wakes, and the tunnel is reconnected right away after wake-up. Before, a sleeping Mac could log in to the gateway dozens of times a night
+- The health check no longer restarts a tunnel that still receives data when ping replies get lost, and a tunnel that keeps going dead is restarted after a growing delay instead of every minute
+
+### Changed
+- A drop that auto-reconnect fixes within 2 minutes no longer sends notifications: "VPN Disconnected" comes only if the tunnel is still down after 2 minutes, and "VPN Reconnected" only after that
+
 ## v1.8.2
 
 ### Changed

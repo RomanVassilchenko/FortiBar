@@ -12,6 +12,17 @@ struct HealthTrackerTests {
         #expect(tracker.record(latency: nil) == .unresponsive)
     }
 
+    @Test func incomingTrafficKeepsATunnelWithLostRepliesAlive() {
+        var tracker = HealthTracker()
+        _ = tracker.record(latency: 9)
+        _ = tracker.record(latency: nil)
+        _ = tracker.record(latency: nil)
+        #expect(tracker.record(latency: nil, trafficSeen: true) == .trafficOnly)
+        #expect(tracker.record(latency: nil) == .failing)
+        #expect(tracker.record(latency: nil) == .failing)
+        #expect(tracker.record(latency: nil) == .unresponsive)
+    }
+
     @Test func oneAnswerClearsTheFailures() {
         var tracker = HealthTracker()
         _ = tracker.record(latency: 5)

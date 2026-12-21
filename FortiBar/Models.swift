@@ -82,11 +82,6 @@ struct AppConfig: Codable {
             )
         }
     }
-
-    /// True when at least one server installs static routes (needs the extra sudo rule).
-    var needsRoutePermission: Bool {
-        servers.contains { !$0.validatedStaticRoutes.isEmpty }
-    }
 }
 
 nonisolated struct VPNServer: Codable, Identifiable, Hashable {

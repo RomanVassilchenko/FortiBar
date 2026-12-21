@@ -55,7 +55,6 @@ private final class TunnelConnection {
     let server: VPNServer
     let process: Process
     let pipe: Pipe
-    let configPath: String
     var routesAdded: [(cidr: String, interface: String)] = []
     var finished = false
     /// A failure was already reported, so termination stays quiet
@@ -92,12 +91,13 @@ private final class TunnelConnection {
     /// The health check stopped this tunnel because it stopped passing traffic
     var restartedForHealth = false
     var notifiedUnresponsive = false
+    /// Received bytes when the last probe started: traffic since then proves the tunnel works
+    var rxAtLastProbe: UInt64 = 0
 
-    init(server: VPNServer, process: Process, pipe: Pipe, configPath: String) {
+    init(server: VPNServer, process: Process, pipe: Pipe) {
         self.server = server
         self.process = process
         self.pipe = pipe
-        self.configPath = configPath
     }
 }
 
@@ -138,6 +138,17 @@ class VPNManager: ObservableObject {
     /// Auto-reconnect waits for the network instead of failing attempts while offline
     private let pathMonitor = NWPathMonitor()
     private var networkAvailable = true
+    /// Between willSleep and didWake. A sleeping Mac (and its Power Nap dark wakes) has no use
+    /// for the tunnel: reconnecting then only adds logins at the gateway, so it waits for wake-up.
+    private var isAsleep = false
+    /// Drops being retried quietly, per server: a notification only comes if the tunnel is not
+    /// back after `outageNoticeDelay`, and "Reconnected" only follows that notification.
+    private var outages: [String: (since: Date, notified: Bool)] = [:]
+    static let outageNoticeDelay: TimeInterval = 120
+    /// Recent health check restarts per server: a tunnel that keeps going dead is restarted
+    /// after the growing `reconnectDelays` instead of every time after 2 seconds
+    private var healthRestarts: [String: (count: Int, at: Date)] = [:]
+    private static let healthRestartWindow: TimeInterval = 600
     /// Interfaces and gateways of the last network path: a change means a new network
     private var networkSignature: [String]?
     private var monitorTimer: Timer?
@@ -163,6 +174,11 @@ class VPNManager: ObservableObject {
         }
         pathMonitor.start(queue: DispatchQueue(label: "fortibar.network"))
 
+        NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.willSleepNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.systemWillSleep() }
+        }
         NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
         ) { [weak self] _ in
@@ -254,58 +270,40 @@ class VPNManager: ObservableObject {
             return
         }
 
-        guard let openfortivpnPath = findOpenfortivpnBinary() else {
-            onMain { $0.connectionFailed(server: server, reason: "openfortivpn not found. Install via: brew install openfortivpn") }
-            return
-        }
-
         // Fail early with a clear message instead of a bare sudo error
-        guard SudoersManager.shared.isAllowed(binaryPath: openfortivpnPath) else {
-            onMain { $0.connectionFailed(server: server, reason: "Administrator permission not set up. Open Settings › Permission.") }
+        guard SudoersManager.shared.helperReady() else {
+            let reason = SudoersManager.shared.status(for: findOpenfortivpnBinary()) == .outdated
+                ? "Administrator permission needs an update. Open Settings › Permission and click Update."
+                : "Administrator permission not set up. Open Settings › Permission."
+            onMain { $0.connectionFailed(server: server, reason: reason) }
             return
         }
 
-        let configURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("fortivpn_\(UUID().uuidString).conf")
-
-        var configContent = """
+        // Handed to the root helper on stdin: the password never touches the disk
+        var config = """
         host = \(server.host)
         port = \(server.port)
         username = \(server.username)
         password = \(password)
         """
-
         if let trustedCert = server.trustedCert, !trustedCert.isEmpty {
-            configContent += "\ntrusted-cert = \(trustedCert)"
+            config += "\ntrusted-cert = \(trustedCert)"
         }
 
-        do {
-            // Created 0600 before the password is written; if that fails, never fall back to a umask-default file
-            guard FileManager.default.createFile(atPath: configURL.path, contents: nil, attributes: [.posixPermissions: 0o600]) else {
-                throw CocoaError(.fileWriteUnknown)
-            }
-            try configContent.write(to: configURL, atomically: false, encoding: .utf8)
-        } catch {
-            try? FileManager.default.removeItem(at: configURL)
-            onMain { $0.connectionFailed(server: server, reason: "Failed to create config: \(error.localizedDescription)") }
-            return
-        }
-
-        var arguments = ["-c", configURL.path]
+        var arguments = ["connect"]
         if server.noRoutesDNS {
             arguments += ["--no-routes", "--no-dns"]
         }
 
         onMain { manager in
-            // Cancelled while the config was being prepared
+            // Cancelled while the permission was checked
             guard let status = manager.status(for: server.id), status.attempt == attempt, status.state == .connecting else {
-                try? FileManager.default.removeItem(at: configURL)
                 return
             }
             if server.noRoutesDNS {
                 manager.addLog(server.name, "Routes and DNS left untouched (--no-routes --no-dns)")
             }
-            manager.start(openfortivpnPath: openfortivpnPath, arguments: arguments, server: server, configPath: configURL.path)
+            manager.start(arguments: arguments, config: config, server: server)
         }
     }
 
@@ -329,18 +327,25 @@ class VPNManager: ObservableObject {
         return commonPaths.first { FileManager.default.isExecutableFile(atPath: $0) }
     }
 
-    /// Main thread: launches `sudo -n openfortivpn …` for one server.
-    private func start(openfortivpnPath: String, arguments: [String], server: VPNServer, configPath: String) {
+    /// Main thread: launches `sudo -n fortibar-helper connect …` for one server.
+    private func start(arguments: [String], config: String, server: VPNServer) {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/sudo")
         // -n: never prompt; without a sudoers rule sudo exits instead of waiting for a tty
-        process.arguments = ["-n", openfortivpnPath] + arguments
+        process.arguments = SudoersManager.helperArguments(arguments)
 
         let pipe = Pipe()
         process.standardOutput = pipe
         process.standardError = pipe
 
-        let conn = TunnelConnection(server: server, process: process, pipe: pipe, configPath: configPath)
+        // Written before launch, while this process still holds the read end (no SIGPIPE),
+        // and closed so the helper sees EOF. A few hundred bytes fit the pipe buffer.
+        let input = Pipe()
+        input.fileHandleForWriting.write(Data((config + "\n").utf8))
+        try? input.fileHandleForWriting.close()
+        process.standardInput = input
+
+        let conn = TunnelConnection(server: server, process: process, pipe: pipe)
         connections[server.id] = conn
 
         pipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
@@ -373,7 +378,7 @@ class VPNManager: ObservableObject {
             try process.run()
         } catch {
             connectionFailed(server: server, reason: "Failed to start process: \(error.localizedDescription)")
-            // No termination callback will come: release the connection (and the config file) now
+            // No termination callback will come: release the connection now
             finish(conn)
         }
     }
@@ -575,9 +580,6 @@ class VPNManager: ObservableObject {
         let server = conn.server
         let reconnected = (status(for: server.id)?.reconnectAttempt ?? 0) > 0
 
-        // openfortivpn read its config at startup: do not keep the password on disk while connected
-        try? FileManager.default.removeItem(atPath: conn.configPath)
-
         let now = Date()
         updateTunnel(server.id) { status in
             status.state = .connected(serverName: server.name)
@@ -592,7 +594,11 @@ class VPNManager: ObservableObject {
         }
         scheduleMonitor()
         notifyStateChange()
-        showNotification(title: reconnected ? "VPN Reconnected" : "VPN Connected", body: server.name)
+        // A quick reconnect stays silent unless the drop was announced
+        let announced = outages.removeValue(forKey: server.id)?.notified ?? false
+        if !reconnected || announced {
+            showNotification(title: reconnected ? "VPN Reconnected" : "VPN Connected", body: server.name)
+        }
 
         let routes = server.validatedStaticRoutes
         guard !routes.isEmpty else { return }
@@ -640,7 +646,7 @@ class VPNManager: ObservableObject {
                     manager.addLog(server.name, "ERROR: could not add route \(cidr) via \(interface): \(result.output)")
                     if SudoersManager.needsPassword(result.output) {
                         SudoersManager.shared.invalidateCache()
-                        manager.addLog(server.name, "Static routes need permission: open Settings › Permission and click Update")
+                        manager.addLog(server.name, "Static routes need permission: open Settings › Permission")
                         manager.showNotification(title: "Static routes not added", body: "\(server.name): update the permission in Settings")
                     }
                 }
@@ -660,8 +666,8 @@ class VPNManager: ObservableObject {
     }
 
     private static func runRoute(_ verb: String, cidr: String, interface: String) -> (success: Bool, output: String) {
-        // Matches the sudoers rule: /sbin/route -n <verb> -net * -interface ppp*
-        let result = Subprocess.run("/usr/bin/sudo", ["-n", "/sbin/route", "-n", verb, "-net", cidr, "-interface", interface])
+        // The helper runs /sbin/route -n <verb> -net <cidr> -interface <pppN> after checking both
+        let result = Subprocess.run("/usr/bin/sudo", SudoersManager.helperArguments(["route", verb, cidr, interface]))
         return (result.status == 0, result.output.trimmingCharacters(in: .whitespacesAndNewlines))
     }
 
@@ -701,8 +707,6 @@ class VPNManager: ObservableObject {
             if conn.process.isRunning {
                 conn.process.terminate()
             }
-            // openfortivpn has read its config by now: do not leave the password on disk
-            try? FileManager.default.removeItem(atPath: conn.configPath)
             endSession(conn, reason: .quit)
         }
         return active.map(\.process)
@@ -730,7 +734,7 @@ class VPNManager: ObservableObject {
     }
 
     /// Main thread. Last resort: SIGKILL the root processes under the sudo parent (openfortivpn,
-    /// its pppd) through the narrow `/bin/kill -KILL <pid>` sudo rule. The usual exit callback
+    /// its pppd) through `fortibar-helper stop <pid>`, which refuses any other process. The usual exit callback
     /// then cleans up; if it still does not come, the entry is dropped.
     private func forceStop(conn: TunnelConnection) {
         let name = conn.server.name
@@ -749,14 +753,13 @@ class VPNManager: ObservableObject {
             var failures: [String] = []
             var notAllowed = false
             for pid in pids {
-                guard let arguments = SudoersManager.forceStopArguments(pid: pid) else {
-                    failures.append("\(pid): pid outside the allowed range")
-                    continue
-                }
-                let result = Subprocess.run("/usr/bin/sudo", arguments)
+                let result = Subprocess.run("/usr/bin/sudo", SudoersManager.helperArguments(["stop", String(pid)]))
                 let output = result.output.trimmingCharacters(in: .whitespacesAndNewlines)
                 if result.status == 0 {
                     killed.append(pid)
+                } else if result.status == SudoersManager.helperRefusedStatus {
+                    // sudo's own process: it exits once openfortivpn is gone
+                    continue
                 } else if SudoersManager.needsPassword(output) {
                     SudoersManager.shared.invalidateCache()
                     notAllowed = true
@@ -771,7 +774,7 @@ class VPNManager: ObservableObject {
                 if pids.isEmpty {
                     manager.addLog(name, "Force stop: no processes found under sudo (pid \(sudoPID))")
                 } else if notAllowed {
-                    manager.addLog(name, "ERROR: could not force-stop openfortivpn: the permission rule does not allow it. Open Settings › Permission and click Update; until then the process may keep running as root")
+                    manager.addLog(name, "ERROR: could not force-stop openfortivpn: the permission is not set up. Open Settings › Permission; until then the process may keep running as root")
                     manager.showNotification(title: "VPN not stopped", body: "\(name): update the permission in Settings")
                 } else {
                     if !killed.isEmpty {
@@ -872,7 +875,13 @@ class VPNManager: ObservableObject {
             }
         case .connected:
             addLog(server.name, "Disconnected (exit code: \(exitCode))")
-            showNotification(title: "VPN Disconnected", body: reconnect ? "\(server.name): reconnecting…" : server.name)
+            if reconnect {
+                if outages[server.id] == nil {
+                    armOutageNotice(serverID: server.id)
+                }
+            } else {
+                showNotification(title: "VPN Disconnected", body: server.name)
+            }
         case .disconnecting:
             addLog(server.name, "Disconnected")
         default:
@@ -880,11 +889,38 @@ class VPNManager: ObservableObject {
         }
 
         if reconnect {
-            scheduleReconnect(server: server, attempt: (status?.reconnectAttempt ?? 0) + 1)
+            let attempt = conn.restartedForHealth
+                ? nextHealthRestartAttempt(serverID: server.id)
+                : (status?.reconnectAttempt ?? 0) + 1
+            scheduleReconnect(server: server, attempt: attempt)
         }
     }
 
     // MARK: - Auto-reconnect
+
+    /// 1 for the first health check restart in a while, then 2, 3, … (longer delays)
+    private func nextHealthRestartAttempt(serverID: String) -> Int {
+        let now = Date()
+        var count = 1
+        if let last = healthRestarts[serverID], now.timeIntervalSince(last.at) < Self.healthRestartWindow {
+            count = last.count + 1
+        }
+        healthRestarts[serverID] = (count, now)
+        return count
+    }
+
+    /// Main thread: notifies about the drop if the tunnel is still not back after `outageNoticeDelay`.
+    private func armOutageNotice(serverID: String) {
+        let since = Date()
+        outages[serverID] = (since, false)
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.outageNoticeDelay) { [weak self] in
+            // Back, disconnected, or re-armed (wake-up) meanwhile; asleep: re-armed on wake-up
+            guard let self, let outage = self.outages[serverID], outage.since == since, !outage.notified,
+                  !self.isAsleep, let status = self.status(for: serverID), !status.isConnected else { return }
+            self.outages[serverID]?.notified = true
+            self.showNotification(title: "VPN Disconnected", body: "\(status.serverName): still reconnecting…")
+        }
+    }
 
     private func autoReconnectEnabled(for serverID: String) -> Bool {
         // Read the saved profile: the option may have changed while connected
@@ -894,7 +930,7 @@ class VPNManager: ObservableObject {
     /// Main thread: keeps the tunnel entry and retries after a growing delay.
     private func scheduleReconnect(server: VPNServer, attempt: Int) {
         let delay = Self.reconnectDelays[min(attempt, Self.reconnectDelays.count) - 1]
-        let date = networkAvailable ? Date().addingTimeInterval(delay) : nil
+        let date = networkAvailable && !isAsleep ? Date().addingTimeInterval(delay) : nil
 
         updateTunnel(server.id) { status in
             status.state = .reconnecting(at: date)
@@ -907,7 +943,7 @@ class VPNManager: ObservableObject {
         notifyStateChange()
 
         guard let date = date else {
-            addLog(server.name, "Waiting for the network to reconnect")
+            addLog(server.name, isAsleep ? "Waiting for wake-up to reconnect" : "Waiting for the network to reconnect")
             return
         }
         addLog(server.name, "Reconnecting in \(Int(delay))s (attempt \(attempt))")
@@ -949,10 +985,10 @@ class VPNManager: ObservableObject {
             removeTunnel(serverID)
             return
         }
-        guard networkAvailable else {
+        guard networkAvailable, !isAsleep else {
             updateTunnel(serverID) { $0.state = .reconnecting(at: nil) }
             notifyStateChange()
-            addLog(server.name, "Waiting for the network to reconnect")
+            addLog(server.name, isAsleep ? "Waiting for wake-up to reconnect" : "Waiting for the network to reconnect")
             return
         }
 
@@ -966,6 +1002,8 @@ class VPNManager: ObservableObject {
         let changed = networkSignature != nil && networkSignature != signature
         networkAvailable = available
         networkSignature = signature
+        // Dark wakes change the network too: everything waits for the real wake-up
+        guard !isAsleep else { return }
 
         // A tunnel often stays "up" over a dead path (Wi-Fi switched, cable pulled): look at it now
         if available, changed || restored {
@@ -1016,7 +1054,6 @@ class VPNManager: ObservableObject {
         conn.pipe.fileHandleForReading.readabilityHandler = nil
         // The handler captures the connection, which owns the process: break the cycle
         conn.process.terminationHandler = nil
-        try? FileManager.default.removeItem(atPath: conn.configPath)
         removeStaticRoutes(conn.routesAdded)
 
         if connections[conn.server.id] === conn {
@@ -1064,7 +1101,7 @@ class VPNManager: ObservableObject {
     private func scheduleMonitor() {
         stopMonitor()
         let active = connectedConnections
-        guard !active.isEmpty else { return }
+        guard !active.isEmpty, !isAsleep else { return }
 
         if isPanelVisible {
             let timer = Timer(timeInterval: Self.monitorInterval, repeats: true) { [weak self] _ in
@@ -1108,6 +1145,7 @@ class VPNManager: ObservableObject {
     }
 
     private func monitorTick() {
+        guard !isAsleep else { return }
         let active = connectedConnections
         guard !active.isEmpty else {
             stopMonitor()
@@ -1152,6 +1190,9 @@ class VPNManager: ObservableObject {
         let interface = status(for: server.id)?.interface
         let knownTarget = conn.probeTarget
         let nameservers = conn.nameservers
+        // monitorTick sampled the counters just before this probe
+        let trafficSeen = conn.traffic.rxBytes &- conn.rxAtLastProbe >= TunnelProbe.trafficProofBytes
+        conn.rxAtLastProbe = conn.traffic.rxBytes
 
         DispatchQueue.global(qos: .utility).async { [weak self] in
             // Once a target has answered it is the one to watch. Until then: the configured host,
@@ -1175,14 +1216,15 @@ class VPNManager: ObservableObject {
                     break
                 }
             }
-            self?.onMain { $0.probeFinished(conn, answeredBy: answeredBy, tried: candidates, latency: latency) }
+            self?.onMain { $0.probeFinished(conn, answeredBy: answeredBy, tried: candidates, latency: latency, trafficSeen: trafficSeen) }
         }
     }
 
-    private func probeFinished(_ conn: TunnelConnection, answeredBy: String?, tried: [String], latency: Double?) {
+    private func probeFinished(_ conn: TunnelConnection, answeredBy: String?, tried: [String], latency: Double?, trafficSeen: Bool) {
         conn.probing = false
-        // The tunnel went away (or was replaced) while the probe was running
-        guard !conn.finished, connections[conn.server.id] === conn,
+        // The tunnel went away (or was replaced) while the probe was running; a probe cut off by
+        // sleep says nothing (wake-up checks again)
+        guard !isAsleep, !conn.finished, connections[conn.server.id] === conn,
               status(for: conn.server.id)?.isConnected == true else { return }
 
         let name = conn.server.name
@@ -1201,7 +1243,7 @@ class VPNManager: ObservableObject {
         let hadProblem = conn.health.isProblem
         let inBurst = now < conn.burstUntil
 
-        switch conn.tracker.record(latency: latency) {
+        switch conn.tracker.record(latency: latency, trafficSeen: trafficSeen) {
         case .good(let milliseconds):
             conn.health = .good(latency: milliseconds)
             conn.notifiedUnresponsive = false
@@ -1209,6 +1251,12 @@ class VPNManager: ObservableObject {
                 addLog(name, "Health check: \(target) answers (\(Int(milliseconds.rounded())) ms)")
             } else if hadProblem {
                 addLog(name, "The tunnel responds again")
+            }
+            conn.nextProbeAt = now.addingTimeInterval(inBurst ? Self.burstProbeInterval : Self.probeInterval)
+        case .trafficOnly:
+            if hadProblem {
+                conn.health = .unknown
+                addLog(name, "No reply from \(target), but traffic arrives: the tunnel works")
             }
             conn.nextProbeAt = now.addingTimeInterval(inBurst ? Self.burstProbeInterval : Self.probeInterval)
         case .waiting:
@@ -1265,15 +1313,30 @@ class VPNManager: ObservableObject {
         if !isPanelVisible { scheduleMonitor() }
     }
 
+    private func systemWillSleep() {
+        isAsleep = true
+        stopMonitor()
+        for status in tunnels {
+            addLog(status.serverName, "Mac is going to sleep: health check and reconnects paused")
+        }
+    }
+
     private func systemDidWake() {
+        isAsleep = false
         guard hasTunnels else { return }
         expediteHealthChecks(reason: "Mac woke up")
+        scheduleMonitor()
+        // Count the outage from now: the sleep itself is not worth a notification
+        for (serverID, outage) in outages where !outage.notified {
+            armOutageNotice(serverID: serverID)
+        }
 
-        // A tunnel waiting out a long backoff retries now instead of up to a minute later
+        // Retry now instead of after a backoff, or after waiting for the wake-up. The network
+        // may still be coming up: a tunnel without it keeps waiting for the network.
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.wakeSettleDelay) { [weak self] in
-            guard let self = self else { return }
+            guard let self = self, !self.isAsleep else { return }
             for status in self.tunnels {
-                if case .reconnecting(let date) = status.state, date != nil {
+                if case .reconnecting = status.state {
                     self.addLog(status.serverName, "Mac woke up: reconnecting now")
                     self.reconnect(serverID: status.serverID)
                 }
@@ -1311,6 +1374,7 @@ class VPNManager: ObservableObject {
     }
 
     private func removeTunnel(_ serverID: String) {
+        outages.removeValue(forKey: serverID)
         tunnels.removeAll { $0.serverID == serverID }
         notifyStateChange()
     }

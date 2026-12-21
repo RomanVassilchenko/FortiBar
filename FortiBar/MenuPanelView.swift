@@ -62,14 +62,8 @@ struct MenuPanelView: View {
         switch model.sudoersStatus {
         case .missing:
             return banner("Administrator permission not set up", "openfortivpn needs it to start the tunnel.", "Set up")
-        case .legacyRule:
-            return banner("Update the permission rule", "One-time step: the sudo rule got a new name.", "Update")
-        case .routesMissing:
-            return banner("Static routes need permission", "Update the rule so routes can be added.", "Update")
-        case .forceStopMissing:
-            return banner("Update the permission rule", "Needed to stop a tunnel that hangs.", "Update")
         case .outdated:
-            return banner("Permission points to another openfortivpn", "Update the rule after moving openfortivpn.", "Update")
+            return banner("Update the administrator permission", "One-time step: FortiBar now uses a safer root helper.", "Update")
         case .binaryNotFound:
             return banner("openfortivpn not found", "Install it with brew install openfortivpn.", "Settings", tab: .general)
         default:

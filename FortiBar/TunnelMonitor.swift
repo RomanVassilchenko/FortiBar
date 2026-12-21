@@ -45,14 +45,21 @@ nonisolated struct HealthTracker: Equatable {
         case unresponsive
         /// The target never answered: stop probing this connection
         case notMeasurable
+        /// No reply, but traffic arrived through the tunnel since the last probe: it works
+        case trafficOnly
     }
 
     /// Feeds one probe result (round trip in ms, nil for no reply) and returns the new verdict.
-    mutating func record(latency: Double?) -> Verdict {
+    /// `trafficSeen`: the tunnel received data since the last probe, so a lost reply proves nothing.
+    mutating func record(latency: Double?, trafficSeen: Bool = false) -> Verdict {
         if let latency {
             established = true
             consecutiveFailures = 0
             return .good(latency: latency)
+        }
+        if trafficSeen {
+            consecutiveFailures = 0
+            return .trafficOnly
         }
         guard established else {
             failuresBeforeFirstSuccess += 1
@@ -167,6 +174,10 @@ nonisolated enum InterfaceCounters {
 }
 
 nonisolated enum TunnelProbe {
+    /// Received bytes between two probes that count as proof of a working tunnel. A dead tunnel
+    /// receives nothing; this stays above stray control packets.
+    static let trafficProofBytes: UInt64 = 1024
+
     private static let hostRegex = try! NSRegularExpression(pattern: "^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$")
     private static let interfaceRegex = try! NSRegularExpression(pattern: "^[a-z]+[0-9]+$")
     private static let pppInterfaceRegex = try! NSRegularExpression(pattern: "^ppp[0-9]+$")

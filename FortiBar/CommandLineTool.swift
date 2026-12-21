@@ -445,7 +445,7 @@ enum CommandLineTool {
           edit <server> [server options] [--name <new name>]
           remove <server> [--yes]             also deletes the saved password
           settings [--allow-multiple on|off] [--health-check on|off] [--openfortivpn-path <path>] [--json]
-          permission [status|install|update]  sudo rule for openfortivpn and static routes
+          permission [status|install|update]  root helper and its sudo rule
           version
 
         Server options:

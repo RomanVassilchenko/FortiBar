@@ -126,7 +126,6 @@ extension CommandLineTool {
         }
         configChanged()
         print("Added \(server.name)" + (KeychainHelper.read(for: server.id) == nil ? " (no password yet: fortibar edit \"\(server.name)\" --password)" : ""))
-        warnIfRoutesNeedPermission(server)
         return 0
     }
 
@@ -226,7 +225,6 @@ extension CommandLineTool {
         if connectionChanged, runningState()?.tunnels.contains(where: { $0.id == server.id }) == true {
             print("Note: \(server.name) is connected; connection changes apply on the next connect")
         }
-        warnIfRoutesNeedPermission(server)
         return 0
     }
 
@@ -388,17 +386,14 @@ extension CommandLineTool {
         let status = SudoersManager.shared.status(for: path)
         let text: String
         switch status {
-        case .managed: text = "ok (\(SudoersManager.rulePath))"
-        case .external: text = "ok (a rule not managed by FortiBar)"
-        case .legacyRule: text = "ok, but under the old OpenFortiMac rule name: run fortibar permission update"
-        case .routesMissing: text = "static routes not allowed: run fortibar permission update"
-        case .forceStopMissing: text = "force stop of a hung tunnel not allowed: run fortibar permission update"
-        case .outdated: text = "rule points to another openfortivpn: run fortibar permission update"
+        case .managed: text = "ok (\(SudoersManager.helperDirectory))"
+        case .openfortivpnChanged: text = "ok, but a different openfortivpn is installed: run fortibar permission update to use it"
+        case .outdated: text = "set up by an earlier version: run fortibar permission update"
         case .missing: text = "not set up: run fortibar permission install"
         case .binaryNotFound: text = "openfortivpn not found"
         }
         print("Permission: \(text)")
-        return [.managed, .external, .legacyRule].contains(status) ? 0 : 1
+        return status.isUsable ? 0 : 1
     }
 
     // MARK: - Helpers
@@ -436,11 +431,6 @@ extension CommandLineTool {
             return 1
         }
         return nil
-    }
-
-    static func warnIfRoutesNeedPermission(_ server: VPNServer) {
-        guard !server.validatedStaticRoutes.isEmpty, !SudoersManager.shared.routesAllowed() else { return }
-        print("Note: static routes need an updated sudo rule: fortibar permission update")
     }
 
     /// Tells a running app to re-read config.json, so it does not overwrite these changes.

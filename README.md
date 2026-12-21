@@ -58,39 +58,25 @@ Releases are signed with an Apple Development certificate and are not notarized 
 
 ### Allow openfortivpn to run as root
 
-openfortivpn needs root to create the tunnel. On first launch FortiBar opens **Settings → Permission**: click **Set Up…** and enter your administrator password once. The app writes this rule to `/etc/sudoers.d/fortibar` (validated with `visudo`, owned by root, read-only):
+openfortivpn needs root to create the tunnel. On first launch FortiBar opens **Settings → Permission**: click **Set Up…** and enter your administrator password once. FortiBar then installs, owned by root:
+
+- `/Library/PrivilegedHelperTools/com.romanvassilchenko.FortiBar/`: `fortibar-helper`, a short shell script, and a copy of openfortivpn with the Homebrew libraries it loads (OpenSSL), relinked to that folder;
+- `/etc/sudoers.d/fortibar` (validated with `visudo`, read-only), one line that lets your user run the helper without a password:
 
 ```
-YOUR_USERNAME ALL = (root) NOPASSWD: /opt/homebrew/bin/openfortivpn
-YOUR_USERNAME ALL = (root) NOPASSWD: /bin/kill -KILL [1-9][0-9], /bin/kill -KILL [1-9][0-9][0-9], /bin/kill -KILL [1-9][0-9][0-9][0-9], /bin/kill -KILL [1-9][0-9][0-9][0-9][0-9]
+YOUR_USERNAME ALL = (root) NOPASSWD: /Library/PrivilegedHelperTools/com.romanvassilchenko.FortiBar/fortibar-helper
 ```
 
-The second line lets FortiBar send `SIGKILL` to a single process id (10 to 99998), used only when openfortivpn hangs and ignores Disconnect for 5 seconds; routes and DNS it set may then stay behind until the next connection. Rules set up by earlier versions lack it: Settings → Permission shows **Update…**. If a server uses static routes, the rule also allows `/sbin/route`, limited to network routes through ppp interfaces. **Remove** in the same place deletes the rule.
+sudo never runs openfortivpn, `route` or `kill` directly. The helper does four things and checks every argument itself:
 
-> **Security note:** with this rule any process running as your user can start openfortivpn as root without a password and force-quit almost any process (not launchd), and `/opt/homebrew` is writable by your user. This is the usual trade-off for openfortivpn GUIs; remove the rule if you stop using the app.
+- `connect`: starts its openfortivpn with the config FortiBar passes on stdin (the password never touches the disk). Only the keys FortiBar writes are accepted (`host`, `port`, `username`, `password`, `trusted-cert`), plus `--no-routes --no-dns`: openfortivpn options such as `--pppd-plugin` or `pinentry` would run any program as root. OpenSSL reads an empty, root-owned config and the system CA store instead of Homebrew's, which your user can change.
+- `stop <pid>`: `SIGKILL`, only for that openfortivpn or a pppd it started, when it ignores Disconnect for 5 seconds (routes and DNS it set may then stay behind until the next connection).
+- `route add|change|delete <IPv4 network> <pppN>`: static routes through the tunnel.
+- `version`: the setup check.
 
-<details>
-<summary>Manual setup</summary>
+Because the helper runs its own copy, upgrading openfortivpn with Homebrew does not change what runs as root: Settings → Permission shows **Update…** to install the new version. Versions before 1.9 used rules that ran openfortivpn, `route` and `kill` directly; they show **Update…** too, and connections wait for it. **Remove** in the same place deletes the helper and the rule.
 
-```bash
-sudo visudo -f /etc/sudoers.d/fortibar
-```
-
-Add these lines, with your macOS username and the output of `which openfortivpn` (`/opt/homebrew/bin/openfortivpn` on Apple Silicon, `/usr/local/bin/openfortivpn` on Intel):
-
-```
-YOUR_USERNAME ALL = (root) NOPASSWD: /opt/homebrew/bin/openfortivpn
-YOUR_USERNAME ALL = (root) NOPASSWD: /bin/kill -KILL [1-9][0-9], /bin/kill -KILL [1-9][0-9][0-9], /bin/kill -KILL [1-9][0-9][0-9][0-9], /bin/kill -KILL [1-9][0-9][0-9][0-9][0-9]
-```
-
-The second line is optional: without it a hung openfortivpn cannot be force-stopped (Settings shows **Update…**).
-
-For static routes add:
-
-```
-YOUR_USERNAME ALL = (root) NOPASSWD: /sbin/route -n add -net * -interface ppp*, /sbin/route -n change -net * -interface ppp*, /sbin/route -n delete -net * -interface ppp*
-```
-</details>
+> **Security note:** any process running as your user can still start and stop FortiBar's tunnels through the helper, but no longer run other code as root. Remove the permission if you stop using the app.
 
 ## Usage
 
@@ -107,9 +93,9 @@ Turn on **Settings → General → Allow multiple connections at once** to run s
 Only one tunnel should own the default route and DNS. In the server editor → **Advanced**:
 
 - **Don't change routes or DNS** runs openfortivpn with `--no-routes --no-dns` (use it for secondary tunnels).
-- **Static routes**: CIDRs, one per line, routed through this tunnel's ppp interface while it is up. Needs the route permission: the panel shows an **Update** banner when it is missing.
+- **Static routes**: CIDRs, one per line, routed through this tunnel's ppp interface while it is up.
 - **Connect at launch**: connect when FortiBar starts.
-- **Reconnect automatically**: when the tunnel drops (network change, sleep, gateway timeout), retry after 2, 5, 10, 20, 30, then every 60 seconds until you disconnect. While offline it waits for the network. Wrong credentials or a certificate error stop the retries.
+- **Reconnect automatically**: when the tunnel drops (network change, sleep, gateway timeout), retry after 2, 5, 10, 20, 30, then every 60 seconds until you disconnect. While offline it waits for the network; while the Mac sleeps (Power Nap included) it waits for the wake-up, then reconnects right away. Wrong credentials or a certificate error stop the retries. A drop that is fixed within 2 minutes stays quiet: the "VPN Disconnected" notification only comes if the tunnel is still not back by then, followed by "VPN Reconnected".
 
 - **Health check host**: a host that only the tunnel reaches (an internal server, say). Leave it empty to ping the far end of the tunnel.
 
@@ -120,7 +106,9 @@ Quitting FortiBar (⌘Q, logout or `SIGTERM`) disconnects every tunnel first, so
 A tunnel can stay "connected" while it no longer carries traffic: after the Mac sleeps, or when Wi-Fi switches to another network. FortiBar pings each connected tunnel every 20 seconds: the server's **Health check host** if set, otherwise the far end of the tunnel or, if that does not answer, the DNS servers the gateway handed out, through the tunnel's own interface. The panel shows the latency; after three missed replies in a row it shows "not responding".
 
 - With **Reconnect automatically** on, the tunnel is restarted at that point. Without it, FortiBar sends a notification and keeps watching.
-- After wake-up or a network change the check runs within seconds and every 3 seconds for half a minute, so a dead tunnel is usually replaced within about 20 seconds instead of whenever openfortivpn notices. A tunnel waiting to reconnect retries right away on wake-up.
+- Data arriving through the tunnel counts as an answer: when replies are lost but at least 1 KB came in since the last check, the tunnel is not restarted.
+- A tunnel that keeps going dead is restarted after a growing delay (2, 5, 10, 20, 30, then 60 seconds) instead of every time after 2 seconds; the count starts over after 10 quiet minutes.
+- The check pauses while the Mac sleeps. After wake-up or a network change it runs within seconds and every 3 seconds for half a minute, so a dead tunnel is usually replaced within about 20 seconds instead of whenever openfortivpn notices. A tunnel waiting to reconnect retries right away on wake-up.
 - A host that never answers (ICMP blocked, not reachable through the tunnel) switches the check off for that connection and logs why; the tunnel is only restarted if the host answered before. Pick another host in the server editor if that happens.
 
 Turn it off in **Settings → General → Check tunnel health** (`fortibar settings --health-check off`).
@@ -146,10 +134,10 @@ fortibar edit branch --add-route 10.40.0.0/16 --auto-connect --auto-reconnect
 fortibar show branch
 fortibar remove branch --yes      # also deletes the saved password
 fortibar settings --allow-multiple on
-fortibar permission update        # reinstall the sudo rule (admin dialog)
+fortibar permission update        # reinstall the root helper (admin dialog)
 ```
 
-`fortibar help` lists every option. `connect` and `disconnect` run through the app (started in the background if needed), which owns the tunnels; the CLI talks to it over a Unix socket in `~/Library/Application Support/FortiBar` that only your user can open. `add`, `edit`, `remove`, `settings` and `permission` change the settings file, the Keychain or the sudo rule themselves and then tell the running app to reload. Passwords are read with `--password` (prompt) or `--password-stdin`, never from arguments.
+`fortibar help` lists every option. `connect` and `disconnect` run through the app (started in the background if needed), which owns the tunnels; the CLI talks to it over a Unix socket in `~/Library/Application Support/FortiBar` that only your user can open. `add`, `edit`, `remove`, `settings` and `permission` change the settings file, the Keychain or the root helper themselves and then tell the running app to reload. Passwords are read with `--password` (prompt) or `--password-stdin`, never from arguments.
 
 Exit codes: `0` success, `1` the command failed (e.g. the tunnel did not come up), `2` usage error or unknown server, `3` FortiBar is not running or could not be started. `status` and `status --json` both exit `3` when the app is not running; `--json` still prints `{"running": false, "tunnels": []}`.
 
@@ -194,7 +182,7 @@ You do not need to fill in `trusted_cert`. When a gateway's certificate cannot b
 ## Troubleshooting
 
 - **"openfortivpn not found"**: check the path in Settings → General against `which openfortivpn`.
-- **"Administrator permission not set up"**: the sudo rule is missing or points to another openfortivpn. Settings → Permission → **Set Up…** (or **Update…**).
+- **"Administrator permission not set up"** or **"needs an update"**: the helper is missing or comes from an earlier version. Settings → Permission → **Set Up…** (or **Update…**). Setting it up needs the Xcode Command Line Tools (`xcode-select --install`), which Homebrew installs anyway.
 - **"FortiBar is damaged" / "cannot be opened"**: see [First launch](#first-launch).
 - **"Certificate error"**: the gateway presents a different certificate than the pinned one. If it was renewed, clear the server's Certificate field. Otherwise do not connect: someone may be intercepting the traffic.
 - **Connection fails**: Settings → Log shows the openfortivpn output.
@@ -204,13 +192,13 @@ You do not need to fill in `trusted_cert`. When a gateway's certificate cannot b
 With Homebrew:
 
 ```bash
-brew uninstall --cask fortibar          # keeps the sudo rule, settings and logs
-brew uninstall --cask --zap fortibar    # also deletes /etc/sudoers.d/fortibar (asks for your password), settings and logs
+brew uninstall --cask fortibar          # keeps the root helper, settings and logs
+brew uninstall --cask --zap fortibar    # also deletes the helper and /etc/sudoers.d/fortibar (asks for your password), settings and logs
 ```
 
 Manually:
 
-1. Settings → Permission → **Remove** and, if you installed it, Settings → General → Command Line Tool → **Remove**, then quit FortiBar.
+1. Settings → Permission → **Remove** (deletes the helper and the sudo rule) and, if you installed it, Settings → General → Command Line Tool → **Remove**, then quit FortiBar.
 2. `rm -rf /Applications/FortiBar.app ~/Library/Application\ Support/FortiBar ~/Library/Logs/FortiBar`
 3. Delete the saved passwords in Keychain Access (service `com.romanvassilchenko.FortiBar.vpn`).
 
@@ -220,7 +208,7 @@ FortiBar has its own bundle identifier, so it installs next to OpenFortiMac. Qui
 
 - **Servers and settings** move from `~/Library/Application Support/OpenFortiMac`.
 - **Passwords** are copied to FortiBar's Keychain service and removed from the old one. If macOS asks whether FortiBar can use the old items, choose **Always Allow** (a refusal is retried on the next launch).
-- **The sudo rule**: open Settings → Permission → **Update…**; one administrator prompt installs `/etc/sudoers.d/fortibar` and removes `/etc/sudoers.d/openfortimac`. A rule you wrote by hand (for example `/etc/sudoers.d/openfortivpn`) is left alone: delete it with `sudo rm`.
+- **The sudo rule**: open Settings → Permission → **Update…**; one administrator prompt installs the helper and `/etc/sudoers.d/fortibar` and removes `/etc/sudoers.d/openfortimac`. A rule you wrote by hand (for example `/etc/sudoers.d/openfortivpn`) is left alone: delete it with `sudo rm`.
 - **Launch at login** must be turned on again in FortiBar's Settings (remove OpenFortiMac from System Settings → General → Login Items).
 
 Then delete `/Applications/OpenFortiMac.app`.
